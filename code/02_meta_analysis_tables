@@ -1,0 +1,806 @@
+# =============================================================================
+# Project: Disparities in Sedation Practice by Patient Preferred Language
+# Script:  Federated Pooling of Table 1s (Sedation Project)
+# Author:  Alex Ortiz (extraction by collaborator)
+# Date:    June 2026
+#
+# PURPOSE
+#   Pool the per-site Table 1 CSVs produced by `make_table1_pair()` across all
+#   ~10 federated sites in the consortium and write final, publication-ready
+#   tables for the sedation project. Produces:
+#     - Pooled Mean (SD) for continuous variables
+#     - Pooled n (%) for categorical variables
+#     - Fixed- AND random-effects pooled SMD (95% CI) plus I-squared, computed
+#       by inverse-variance meta-analysis over site-level SMDs
+#   Both a "long" CSV and a "wide" Excel-style CSV that matches the requested
+#   layout (English | Spanish | Total | Pooled SMD (95% CI) | I^2) are written.
+#
+# INPUTS
+#   For each site in `site_dirs`, the script expects the descriptive and
+#   comparison CSVs that `make_table1_pair()` writes to `sedation_tables_dir`,
+#   e.g.:
+#     {institution}_table1_primary_cohort_descriptive.csv
+#     {institution}_table1_primary_cohort_comparisons.csv
+#
+# CENSORING / SUPPRESSION
+#   Cells with n < 10 are suppressed at the site level (n_censored = "<10" or
+#   "suppressed"). This script:
+#     * Drops suppressed rows from the pooling for that variable-group cell
+#     * Tracks how many sites contributed to each pooled estimate
+#     * Suppresses the final pooled cell if cumulatively < 10 across sites
+#       (configurable via `pooled_min_n`)
+#     * Records every suppression decision in a log
+#
+# OUTPUTS
+#   Written to `pooled_output_dir`:
+#     sedation_pooled_table1_{cohort}_{by}_long.csv   (one row per stat)
+#     sedation_pooled_table1_{cohort}_{by}_wide.csv   (English | Spanish | Total | SMD | I^2)
+#     sedation_pooled_table1_extraction_log.csv       (per-table run log)
+#     sedation_pooled_table1_suppression_log.csv      (per-cell suppression log)
+# =============================================================================
+
+# ---- Packages ---------------------------------------------------------------
+packages <- c("data.table", "yaml", "rprojroot", "metafor", "stringr")
+install_if_missing <- function(p) {
+  if (!requireNamespace(p, quietly = TRUE)) {
+    install.packages(p, dependencies = TRUE, repos = "https://cloud.r-project.org")
+  }
+  library(p, character.only = TRUE)
+}
+invisible(sapply(packages, install_if_missing))
+
+# ---- Paths ------------------------------------------------------------------
+# Mirror the directory discovery pattern from the main analysis script so this
+# can be dropped into the same project tree without configuration changes.
+project_root <- file.path(
+  find_root(rprojroot::has_dir("deep_sedation_language_final")),
+  "deep_sedation_language_final"
+)
+config_dir <- file.path(project_root, "config")
+config_file <- c(
+  file.path(config_dir, "deep_sedation_language_config.yaml"),
+  file.path(config_dir, "deep_sedation_language_config.yml")
+)
+config_file <- config_file[file.exists(config_file)]
+if (length(config_file) == 0) stop("No config file found (.yaml or .yml)")
+config <- yaml::read_yaml(config_file[1])
+
+local_dir         <- config$local_dir
+output_dir        <- file.path(local_dir, "output/")
+final_data_dir    <- file.path(output_dir, "FINAL_DATA_UPLOAD_ME/")
+sedation_project  <- file.path(final_data_dir, "sedation_project/")
+sedation_tables_dir <- file.path(sedation_project, "final_tables/")
+
+# Where each site's CSVs were collected to. Override `federated_input_dir` in
+# the config file if pooled inputs live somewhere else (e.g., a shared bucket).
+federated_input_dir <- if (!is.null(config$federated_input_dir)) {
+  config$federated_input_dir
+} else {
+  # Default: federated_inputs lives at the project root, not under output/
+  file.path(project_root, "federated_inputs", "sedation_project")
+}
+
+pooled_output_dir <- if (!is.null(config$pooled_output_dir)) {
+  config$pooled_output_dir
+} else {
+  file.path(project_root, "pooled_outputs", "sedation_project")
+}
+dir.create(pooled_output_dir, recursive = TRUE, showWarnings = FALSE)
+
+# ---- User-tunable parameters -------------------------------------------------
+# Minimum cumulative pooled n required to display a cell. Cells where the
+# cross-site sum is below this floor get suppressed in the final output.
+pooled_min_n <- 10L
+
+# Whether to use random-effects (TRUE) or fixed-effect (FALSE) meta-analysis
+# for the pooled SMD. The example output uses values consistent with
+# random-effects so we default to TRUE.
+use_random_effects <- TRUE
+
+# Whether to report the SMD point estimate and CI as absolute values. The team's
+# published table convention shows |SMD|; set FALSE to keep signs.
+report_absolute_smd <- TRUE
+
+# =============================================================================
+# Sedation project tables to pool
+# Keep this list in lockstep with the make_table1_pair() calls in the main
+# analysis script (steps 1-6 of the SEDATION PROJECT section).
+# =============================================================================
+sedation_tables <- data.table(
+  cohort_name      = c(
+    "total_cohort_lang_cat_2",
+    # Step 5 - primary cohorts and broader
+    "primary_cohort_all_icus",
+    "primary_cohort",
+    # Step 6 - subgroup / sensitivity cohorts (all by lang_cat_6)
+    "hispanic_cohort",
+    "micu_cohort",
+    "arf_cohort",
+    "pre_pandemic_cohort",
+    "pandemic_cohort",
+    "endemic_cohort",
+    "rass_2hrs_cohort",
+    "no_neuro_cohort",
+    "no_cont_nmba_cohort",
+    "ethnicity_reclass_cohort",
+    "no_unknown_ethnicity_cohort",
+    "full_48hr_cohort",
+    "rerun"
+  ),
+  by_var           = c(
+    "lang_cat_2",
+    "lang_cat_6"
+    rep("lang_cat_6", 18)
+  ),
+  reference_level  = "english"
+)
+
+# Site directories. Either supply `site_dirs` in the YAML config (preferred for
+# a real federated run) or rely on auto-discovery: any subdirectory of
+# `federated_input_dir` is treated as one site.
+site_dirs <- if (!is.null(config$site_dirs)) {
+  config$site_dirs
+} else {
+  list.dirs(federated_input_dir, recursive = FALSE)
+}
+if (length(site_dirs) == 0) {
+  stop(
+    "No site directories found.\n",
+    "  Looked in: ", federated_input_dir, "\n",
+    "  Either set `federated_input_dir` to the parent folder of your site\n",
+    "  subdirectories, or list `site_dirs:` explicitly in the YAML config."
+  )
+}
+message("Found ", length(site_dirs), " site directories.")
+
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
+
+# ---- 1. Read & sanitize one site's pair --------------------------------------
+# Pulls `_descriptive.csv` and `_comparisons.csv` for one cohort/site. Returns
+# NULL with a message if either is missing -- this is normal in a federated
+# context (a site may not have run a particular cohort).
+read_site_pair <- function(site_dir, cohort_name) {
+  site_id <- basename(site_dir)
+  desc_pat <- paste0("_table1_", cohort_name, "_descriptive\\.csv$")
+  comp_pat <- paste0("_table1_", cohort_name, "_comparisons\\.csv$")
+  desc_files <- list.files(site_dir, pattern = desc_pat, full.names = TRUE, recursive = TRUE)
+  comp_files <- list.files(site_dir, pattern = comp_pat, full.names = TRUE, recursive = TRUE)
+
+  if (length(desc_files) == 0) {
+    return(list(desc = NULL, comp = NULL,
+                missing_reason = paste0("Site '", site_id, "' missing descriptive file for ", cohort_name)))
+  }
+  desc <- tryCatch(fread(desc_files[1]), error = function(e) NULL)
+  comp <- if (length(comp_files) > 0) {
+    tryCatch(fread(comp_files[1]), error = function(e) NULL)
+  } else {
+    NULL
+  }
+  list(desc = desc, comp = comp, missing_reason = NA_character_)
+}
+
+# ---- 2. Detect a suppressed row in the descriptive file ----------------------
+# A row is suppressed if n_censored is "<10" or "suppressed", OR if the numeric
+# n field is NA after censoring (which is what make_table1_federated() does
+# during complementary suppression).
+is_suppressed_desc <- function(dt) {
+  if (!"n_censored" %in% names(dt)) return(rep(FALSE, nrow(dt)))
+  cens <- as.character(dt$n_censored)
+  cens %in% c("<10", "suppressed") | is.na(dt$n)
+}
+
+# ---- 3. Pool a continuous variable across sites for ONE group ----------------
+# Combined-mean and combined-variance formulas. Sites with NA mean/SD or
+# n < 1 are dropped (and counted in `n_sites_dropped`).
+pool_continuous_one_group <- function(site_means, site_sds, site_ns) {
+  ok <- !is.na(site_means) & !is.na(site_sds) & !is.na(site_ns) & site_ns >= 1
+  n_sites_used    <- sum(ok)
+  n_sites_dropped <- sum(!ok)
+  if (n_sites_used == 0) {
+    return(list(n = NA_real_, mean = NA_real_, sd = NA_real_,
+                n_sites_used = 0L, n_sites_dropped = n_sites_dropped))
+  }
+  m  <- site_means[ok]; s <- site_sds[ok]; n <- site_ns[ok]
+  N  <- sum(n)
+  mu <- sum(n * m) / N
+  # Pooled variance via the law of total variance:
+  # Var = [ Σ(n_i - 1) s_i^2 + Σ n_i (m_i - mu)^2 ] / (N - 1)
+  if (N <= 1) {
+    sd_pooled <- NA_real_
+  } else {
+    within  <- sum((n - 1) * s^2)
+    between <- sum(n * (m - mu)^2)
+    sd_pooled <- sqrt((within + between) / (N - 1))
+  }
+  list(n = N, mean = mu, sd = sd_pooled,
+       n_sites_used = n_sites_used, n_sites_dropped = n_sites_dropped)
+}
+
+# ---- 4. Pool a categorical variable for ONE level x group cell ---------------
+# Each site contributes (n_level, N_group). Output sums and pct = sum/total.
+pool_categorical_one_cell <- function(site_n_levels, site_N_groups) {
+  ok <- !is.na(site_n_levels) & !is.na(site_N_groups) & site_N_groups >= 1
+  n_sites_used    <- sum(ok)
+  n_sites_dropped <- sum(!ok)
+  if (n_sites_used == 0) {
+    return(list(n = NA_real_, N = NA_real_, pct = NA_real_,
+                n_sites_used = 0L, n_sites_dropped = n_sites_dropped))
+  }
+  n_total <- sum(site_n_levels[ok])
+  N_total <- sum(site_N_groups[ok])
+  list(n = n_total, N = N_total, pct = if (N_total > 0) 100 * n_total / N_total else NA_real_,
+       n_sites_used = n_sites_used, n_sites_dropped = n_sites_dropped)
+}
+
+# ---- 5. Get the SE of an SMD ------------------------------------------------
+# Prefers `smd_se` from the comparisons file (now produced at every site as of
+# the May 2026 update -- exact Hedges SE for continuous and binary categorical
+# SMDs, Yang & Dalton variance for multilevel categorical SMDs).
+#
+# Falls back to the Hedges large-sample n-based approximation
+#   Var(d) ≈ (n1+n2)/(n1*n2) + d^2/(2*(n1+n2))
+# only for older site CSVs that pre-date the smd_se export. This fallback is
+# correct for continuous/binary SMDs but slightly under-estimates uncertainty
+# for multilevel categoricals -- a warning is emitted whenever the fallback is
+# used, so the analyst can update the offending site's site-level script.
+smd_se_for_meta <- function(smd_block) {
+  # Returns a numeric vector aligned to smd_block's rows.
+  if (!is.data.table(smd_block)) smd_block <- as.data.table(smd_block)
+  has_se_col   <- "smd_se" %in% names(smd_block)
+  reported_se  <- if (has_se_col) suppressNNumericWarn(as.numeric(smd_block$smd_se)) else rep(NA_real_, nrow(smd_block))
+  out <- reported_se
+
+  # Where smd_se wasn't populated, fall back to the n-based formula and warn
+  needs_fallback <- is.na(out) & !is.na(smd_block$smd) &
+    !is.na(smd_block$group1_n) & !is.na(smd_block$group2_n) &
+    smd_block$group1_n > 1 & smd_block$group2_n > 1
+
+  if (any(needs_fallback)) {
+    fallback_sites <- unique(smd_block$site[needs_fallback])
+    warning(
+      "Using n-based fallback SE for ", sum(needs_fallback),
+      " row(s) from site(s): ", paste(fallback_sites, collapse = ", "),
+      ". These sites should re-run with the updated make_table1_comparisons() ",
+      "to produce smd_se directly."
+    )
+    n1 <- smd_block$group1_n[needs_fallback]
+    n2 <- smd_block$group2_n[needs_fallback]
+    d  <- smd_block$smd[needs_fallback]
+    out[needs_fallback] <- sqrt((n1 + n2) / (n1 * n2) + d^2 / (2 * (n1 + n2)))
+  }
+  out
+}
+
+# Tiny helper: as.numeric() warns on empty strings; we want silent NA conversion.
+suppressNNumericWarn <- function(x) suppressWarnings(as.numeric(x))
+
+# ---- 6. Meta-analyze site-level SMDs into a pooled SMD + 95% CI + I^2 --------
+# Skips sites with suppressed/missing SMDs. Falls back to a single-site value
+# when only one site contributed (CI = NA, I^2 = NA in that case).
+pool_smd_meta <- function(smds, ses, site_ids = NULL, use_random_effects = TRUE) {
+  ok <- !is.na(smds) & !is.na(ses) & ses > 0
+  sites_used    <- if (!is.null(site_ids)) site_ids[ok]  else NULL
+  sites_dropped <- if (!is.null(site_ids)) site_ids[!ok] else NULL
+  
+  smds <- smds[ok]; ses <- ses[ok]
+  k <- length(smds)
+  
+  if (k == 0) {
+    return(list(est = NA_real_, ci_lb = NA_real_, ci_ub = NA_real_,
+                i2 = NA_real_, k_sites = 0L, method = NA_character_,
+                sites_used = sites_used, sites_dropped = sites_dropped))
+  }
+  if (k == 1) {
+    return(list(est = smds[1],
+                ci_lb = smds[1] - 1.96 * ses[1],
+                ci_ub = smds[1] + 1.96 * ses[1],
+                i2 = NA_real_, k_sites = 1L, method = "single_site",
+                sites_used = sites_used, sites_dropped = sites_dropped))
+  }
+  method <- if (use_random_effects) "REML" else "FE"
+  fit <- tryCatch(
+    metafor::rma(yi = smds, sei = ses, method = method),
+    error = function(e) NULL
+  )
+  if (is.null(fit)) {
+    return(list(est = NA_real_, ci_lb = NA_real_, ci_ub = NA_real_,
+                i2 = NA_real_, k_sites = k, method = "rma_failed",
+                sites_used = sites_used, sites_dropped = sites_dropped))
+  }
+  list(est = as.numeric(fit$beta),
+       ci_lb = fit$ci.lb, ci_ub = fit$ci.ub,
+       i2 = fit$I2, k_sites = k, method = method,
+       sites_used = sites_used, sites_dropped = sites_dropped)
+}
+
+# ---- 7. Cosmetic formatters --------------------------------------------------
+fmt_n_pct      <- function(n, pct) sprintf("%s (%.1f%%)", formatC(n, format = "d", big.mark = ","), pct)
+fmt_mean_sd    <- function(m, s)   sprintf("%.1f (%.1f)", m, s)
+fmt_sites_dropped <- function(sites) {
+  if (is.null(sites) || length(sites) == 0) NA_character_
+  else paste(sites, collapse = "; ")
+}
+
+# SMD formatter. Convention in the team's published table is to show the
+# absolute value of the SMD (always positive); set `report_absolute_smd <- FALSE`
+# at the top of the script to override and report signed values instead.
+# Always uses ", " between CI bounds to avoid "-0.37--0.21" collisions.
+fmt_smd_ci <- function(d, lb, ub, absolute = NULL) {
+  if (is.na(d)) return(NA_character_)
+  # Look up the config flag from the global env if not explicitly passed
+  if (is.null(absolute)) {
+    absolute <- if (exists("report_absolute_smd", envir = globalenv())) {
+      get("report_absolute_smd", envir = globalenv())
+    } else {
+      TRUE
+    }
+  }
+  if (isTRUE(absolute)) {
+    bounds <- sort(abs(c(lb, ub)))
+    sprintf("%.2f (%.2f-%.2f)", abs(d), bounds[1], bounds[2])
+  } else {
+    sprintf("%.2f (%.2f, %.2f)", d, lb, ub)
+  }
+}
+fmt_i2 <- function(i2) {
+  if (is.na(i2)) NA_character_ else sprintf("%.2f", i2 / 100)
+}
+suppressed_tag <- "Suppressed"
+
+
+# =============================================================================
+# CORE: pool one (cohort, by_var) pair across all sites
+#
+# Uses a small environment (`run_env`) to accumulate the extraction and
+# suppression logs across calls. This avoids relying on `<<-` writing to the
+# global scope and keeps the helper purely functional from the caller's view.
+# =============================================================================
+pool_one_table <- function(cohort_name, by_var, reference_level,
+                           site_dirs, pooled_min_n, use_random_effects,
+                           run_env) {
+
+  message("\n=== Pooling: ", cohort_name, " by ", by_var, " ===")
+
+  # ---- 1. Read every site's descriptive + comparisons CSVs --------------
+  per_site <- lapply(site_dirs, function(d) {
+    list(site = basename(d), data = read_site_pair(d, cohort_name))
+  })
+
+  has_data <- vapply(per_site, function(x) !is.null(x$data$desc), logical(1))
+  if (!any(has_data)) {
+    message("  -> no sites have data for this table; skipping")
+    run_env$extraction_log[[length(run_env$extraction_log) + 1]] <- data.table(
+      cohort_name = cohort_name, by_var = by_var,
+      n_sites_attempted = length(site_dirs), n_sites_with_data = 0L,
+      status = "no_site_data", note = "No descriptive files found at any site"
+    )
+    return(NULL)
+  }
+
+  # ---- 2. Stack descriptive rows; keep site label -----------------------
+  desc_all <- rbindlist(
+    lapply(per_site[has_data], function(x) {
+      d <- copy(x$data$desc); d[, site_id := x$site]; d
+    }),
+    fill = TRUE, use.names = TRUE
+  )
+  comp_all <- rbindlist(
+    lapply(per_site[has_data], function(x) {
+      if (is.null(x$data$comp)) return(NULL)
+      d <- copy(x$data$comp); d[, site_id := x$site]; d
+    }),
+    fill = TRUE, use.names = TRUE
+  )
+
+  # Mark suppressed rows so they can be excluded from pooling
+  desc_all[, suppressed := is_suppressed_desc(desc_all)]
+
+  # ---- 3. Identify groups (levels of `by_var`) -------------------------
+  # `group` here matches the column produced by make_table1_federated().
+  groups <- unique(desc_all$group[!is.na(desc_all$group)])
+  groups <- groups[groups != "overall"]
+  if (length(groups) == 0) {
+    message("  -> no group levels present; skipping")
+    return(NULL)
+  }
+  # Order: reference first, then the rest alphabetically (consistent with
+  # comparisons file ordering)
+  groups <- c(reference_level, sort(setdiff(groups, reference_level)))
+  groups <- intersect(groups, unique(desc_all$group))
+
+  # ---- 4. Pool per variable -------------------------------------------
+  variables <- unique(desc_all$variable)
+  long_rows <- list()
+
+  for (v in variables) {
+    var_rows  <- desc_all[variable == v]
+    var_type  <- unique(var_rows$variable_type)[1]
+
+    # --- Continuous --------------------------------------------------
+    if (var_type == "continuous") {
+      pooled_per_group <- list()
+      for (g in groups) {
+        sub <- var_rows[group == g & suppressed == FALSE]
+        pg  <- pool_continuous_one_group(sub$mean, sub$sd, sub$n)
+        # Apply pooled minimum-n suppression
+        if (!is.na(pg$n) && pg$n < pooled_min_n) {
+          run_env$suppression_log[[length(run_env$suppression_log) + 1]] <- data.table(
+            cohort_name = cohort_name, by_var = by_var, variable = v,
+            level = NA_character_, group = g,
+            reason = paste0("Pooled n (", pg$n, ") < pooled_min_n (", pooled_min_n, ")"),
+            n_sites_used = pg$n_sites_used, n_sites_dropped = pg$n_sites_dropped
+          )
+          pg$mean <- NA_real_; pg$sd <- NA_real_
+        }
+        pooled_per_group[[g]] <- pg
+      }
+      # Total (pool all groups together as if one cohort)
+      total_sub <- var_rows[suppressed == FALSE]
+      pooled_total <- pool_continuous_one_group(total_sub$mean, total_sub$sd, total_sub$n)
+
+      # --- SMD meta-analysis: pull rows from comparisons file ---------
+      smd_block <- if (nrow(comp_all) > 0) {
+        comp_all[variable == v & variable_type == "continuous"]
+      } else {
+        NULL
+      }
+      smd_pool <- list(est = NA_real_, ci_lb = NA_real_, ci_ub = NA_real_,
+                       i2 = NA_real_, k_sites = 0L, method = NA_character_)
+      if (!is.null(smd_block) && nrow(smd_block) > 0) {
+        ses <- smd_se_for_meta(smd_block)
+        smd_pool <- pool_smd_meta(smd_block$smd, ses, site_ids = smd_block$site_id, use_random_effects)
+      }
+
+      # Emit one row per group + total + smd summary
+      for (g in groups) {
+        pg <- pooled_per_group[[g]]
+        long_rows[[length(long_rows) + 1]] <- data.table(
+          cohort_name = cohort_name, by_var = by_var,
+          variable = v, variable_type = "continuous", level = NA_character_,
+          group = g, statistic = "mean_sd",
+          n = pg$n, value_a = pg$mean, value_b = pg$sd,
+          formatted = if (is.na(pg$mean) || is.na(pg$sd)) suppressed_tag else fmt_mean_sd(pg$mean, pg$sd),
+          n_sites_used = pg$n_sites_used, n_sites_dropped = pg$n_sites_dropped,
+          smd_est = NA_real_, smd_ci_lb = NA_real_, smd_ci_ub = NA_real_, i2 = NA_real_, smd_k_sites = NA_integer_,
+          smd_sites_dropped = NA_character_
+        )
+      }
+      long_rows[[length(long_rows) + 1]] <- data.table(
+        cohort_name = cohort_name, by_var = by_var,
+        variable = v, variable_type = "continuous", level = NA_character_,
+        group = "total", statistic = "mean_sd",
+        n = pooled_total$n, value_a = pooled_total$mean, value_b = pooled_total$sd,
+        formatted = if (is.na(pooled_total$mean) || is.na(pooled_total$sd)) suppressed_tag else fmt_mean_sd(pooled_total$mean, pooled_total$sd),
+        n_sites_used = pooled_total$n_sites_used, n_sites_dropped = pooled_total$n_sites_dropped,
+        smd_est = smd_pool$est, smd_ci_lb = smd_pool$ci_lb, smd_ci_ub = smd_pool$ci_ub,
+        i2 = smd_pool$i2, smd_k_sites = smd_pool$k_sites, smd_sites_dropped = fmt_sites_dropped(smd_pool$sites_dropped)
+      )
+    }
+
+    # --- Categorical -------------------------------------------------
+    if (var_type == "categorical") {
+      levels <- unique(var_rows$level[!is.na(var_rows$level)])
+      # Per-group totals (denominators) come from the descriptive file's N
+      # column; we use whatever rows survive censoring within the cell.
+      for (lev in levels) {
+        for (g in groups) {
+          sub <- var_rows[group == g & level == lev & suppressed == FALSE]
+          # Be defensive: a site may have suppressed this level but kept N
+          pc <- pool_categorical_one_cell(sub$n, sub$N)
+          # Log if no sites contributed at all (all sites had suppressed cells)
+          if (pc$n_sites_used == 0) {
+            run_env$suppression_log[[length(run_env$suppression_log) + 1]] <- data.table(
+              cohort_name = cohort_name, by_var = by_var, variable = v,
+              level = lev, group = g,
+              reason = "All sites had suppressed cells (n < 10) for this level/group",
+              n_sites_used = 0L, n_sites_dropped = pc$n_sites_dropped
+            )
+          } else if (!is.na(pc$n) && pc$n < pooled_min_n) {
+            run_env$suppression_log[[length(run_env$suppression_log) + 1]] <- data.table(
+              cohort_name = cohort_name, by_var = by_var, variable = v,
+              level = lev, group = g,
+              reason = paste0("Pooled n (", pc$n, ") < pooled_min_n (", pooled_min_n, ")"),
+              n_sites_used = pc$n_sites_used, n_sites_dropped = pc$n_sites_dropped
+            )
+            pc$n <- NA_real_; pc$pct <- NA_real_
+          }
+          long_rows[[length(long_rows) + 1]] <- data.table(
+            cohort_name = cohort_name, by_var = by_var,
+            variable = v, variable_type = "categorical", level = as.character(lev),
+            group = g, statistic = "n_pct",
+            n = pc$n, value_a = pc$n, value_b = pc$pct,
+            formatted = if (is.na(pc$n) || is.na(pc$pct)) suppressed_tag else fmt_n_pct(pc$n, pc$pct),
+            n_sites_used = pc$n_sites_used, n_sites_dropped = pc$n_sites_dropped,
+            smd_est = NA_real_, smd_ci_lb = NA_real_, smd_ci_ub = NA_real_, i2 = NA_real_, smd_k_sites = NA_integer_,
+            smd_sites_dropped = NA_character_
+          )
+        }
+        # Total column for this level (sum across groups)
+        sub_total <- var_rows[level == lev & suppressed == FALSE]
+        pc_total <- pool_categorical_one_cell(sub_total$n, sub_total$N)
+        long_rows[[length(long_rows) + 1]] <- data.table(
+          cohort_name = cohort_name, by_var = by_var,
+          variable = v, variable_type = "categorical", level = as.character(lev),
+          group = "total", statistic = "n_pct",
+          n = pc_total$n, value_a = pc_total$n, value_b = pc_total$pct,
+          formatted = if (is.na(pc_total$n) || is.na(pc_total$pct)) suppressed_tag else fmt_n_pct(pc_total$n, pc_total$pct),
+          n_sites_used = pc_total$n_sites_used, n_sites_dropped = pc_total$n_sites_dropped,
+          smd_est = NA_real_, smd_ci_lb = NA_real_, smd_ci_ub = NA_real_, i2 = NA_real_, smd_k_sites = NA_integer_,
+          smd_sites_dropped = NA_character_
+        )
+      }
+
+      # SMD block for this categorical variable: one omnibus SMD per site
+      # (the comparisons file rows where statistic == "overall_difference" or
+      # the multilevel SMD on the unlevel'd row). For binary categoricals
+      # there's also a per-level row -- we pool the omnibus row for the
+      # variable header. Per-level risk-difference rows are not pooled here
+      # since the n/pct already encode the magnitude.
+      #smd_block <- if (nrow(comp_all) > 0) {
+      #    comp_all[variable == v & variable_type == "categorical" & is.na(level)]
+      # } else {
+      #  NULL
+      smd_block <- if (nrow(comp_all) > 0) {
+    # For binary categoricals, grab the signed binary SMD
+      binary_rows <- comp_all[
+        variable == v & variable_type == "categorical" & 
+        statistic == "risk_difference"
+      ]
+    # For multi-level categoricals, grab the omnibus SMD
+    omnibus_rows <- comp_all[
+      variable == v & variable_type == "categorical" & 
+      is.na(level)
+    ]
+  
+    if (nrow(binary_rows) > 0) {
+      binary_rows
+    } else {
+      omnibus_rows
+    }
+    } else {
+    NULL
+      }
+      smd_pool <- list(est = NA_real_, ci_lb = NA_real_, ci_ub = NA_real_,
+                       i2 = NA_real_, k_sites = 0L, method = NA_character_)
+      if (!is.null(smd_block) && nrow(smd_block) > 0) {
+        ses <- smd_se_for_meta(smd_block)
+        smd_pool <- pool_smd_meta(smd_block$smd, ses, site_ids = smd_block$site_id, use_random_effects)
+      }
+      # Emit a "header" row for the variable carrying the SMD/I^2 for the
+      # whole categorical (matches the example layout).
+      long_rows[[length(long_rows) + 1]] <- data.table(
+        cohort_name = cohort_name, by_var = by_var,
+        variable = v, variable_type = "categorical", level = NA_character_,
+        group = "header", statistic = "smd_summary",
+        n = NA_real_, value_a = NA_real_, value_b = NA_real_,
+        formatted = NA_character_,
+        n_sites_used = NA_integer_, n_sites_dropped = NA_integer_,
+        smd_est = smd_pool$est, smd_ci_lb = smd_pool$ci_lb, smd_ci_ub = smd_pool$ci_ub,
+        i2 = smd_pool$i2, smd_k_sites = smd_pool$k_sites,
+        smd_sites_dropped = fmt_sites_dropped(smd_pool$sites_dropped)
+      )
+    }
+  }
+
+  long <- rbindlist(long_rows, fill = TRUE, use.names = TRUE)
+
+  # ---- 5. Build a "wide" presentation table that mirrors the Excel example
+  # Columns: Variable | <each non-ref group> | <ref group> | Total | SMD (95% CI) | I^2
+  # The example has English | Spanish | Total | SMD | I^2 (binary lang_cat_6).
+  wide <- build_wide_table(long, groups, reference_level, 
+                         n_sites_total = sum(has_data))
+
+  # ---- 6. Write outputs ------------------------------------------------
+  out_long <- file.path(pooled_output_dir,
+                        paste0("sedation_pooled_table1_", cohort_name, "_", by_var, "_long.csv"))
+  out_wide <- file.path(pooled_output_dir,
+                        paste0("sedation_pooled_table1_", cohort_name, "_", by_var, "_wide.csv"))
+  fwrite(long, out_long)
+  fwrite(wide, out_wide)
+  message("  wrote: ", basename(out_long))
+  message("  wrote: ", basename(out_wide))
+
+  run_env$extraction_log[[length(run_env$extraction_log) + 1]] <- data.table(
+    cohort_name = cohort_name, by_var = by_var,
+    n_sites_attempted = length(site_dirs),
+    n_sites_with_data = sum(has_data),
+    status = "success",
+    note = paste0("Wrote ", basename(out_long), " and ", basename(out_wide))
+  )
+
+  invisible(list(long = long, wide = wide))
+}
+
+
+# =============================================================================
+# Wide-format builder (matches the Excel template the team uses)
+#
+# Produces a data.table laid out like the example workbook:
+#   Variable | <reference group> | <other groups...> | total | Pooled SMD (95% CI) | I^2
+# Categorical variables are emitted as a header row (carrying the SMD/I^2)
+# followed by indented per-level rows (n (%)). Continuous variables emit a
+# header row then a single "  Pooled Mean (SD)" row.
+# =============================================================================
+build_wide_table <- function(long, groups, reference_level, n_sites_total) {
+  ordered_groups <- c(reference_level, sort(setdiff(groups, reference_level)))
+  ordered_cols   <- c(ordered_groups, "total")
+  smd_col_name   <- "Pooled SMD (95% CI)"
+  i2_col_name    <- "I^2"
+
+  # ---- Header row: cohort N for each column --------------------------------
+  per_group_totals <- long[
+    !is.na(n) & group %in% ordered_cols,
+    .(N = max(n, na.rm = TRUE)),
+    by = group
+  ]
+  setkey(per_group_totals, group)
+
+  header_vals <- vapply(ordered_cols, function(g) {
+    nv <- per_group_totals[g, N][1]
+    if (length(nv) == 0 || is.na(nv)) "(N = NA)"
+    else sprintf("(N = %s)", formatC(nv, format = "d", big.mark = ","))
+  }, character(1))
+
+  header_row <- as.data.table(
+    c(list(Variable = "Overall"),
+      setNames(as.list(header_vals), ordered_cols),
+      setNames(list(NA_character_, NA_character_), c(smd_col_name, i2_col_name)))
+  )
+
+  # ---- Body rows ---------------------------------------------------------
+  body_rows        <- list()
+  footnotes        <- list()
+  footnote_counter <- 1L
+  variables        <- unique(long$variable)
+
+  blank_cells <- function() setNames(as.list(rep(NA_character_, length(ordered_cols))), ordered_cols)
+
+  for (v in variables) {
+    var_long <- long[variable == v]
+    var_type <- unique(var_long$variable_type)[1]
+
+    # Pull the SMD-carrying row for this variable
+    smd_row <- var_long[
+      statistic == "smd_summary" |
+        (statistic == "mean_sd" & group == "total")
+    ]
+
+    # Base SMD and I2 text
+    smd_text <- if (nrow(smd_row) == 0 || is.na(smd_row$smd_est[1])) {
+      NA_character_
+    } else {
+      fmt_smd_ci(smd_row$smd_est[1], smd_row$smd_ci_lb[1], smd_row$smd_ci_ub[1])
+    }
+    i2_text <- if (nrow(smd_row) == 0) NA_character_ else fmt_i2(smd_row$i2[1])
+
+    # Check for dropped sites and append footnote marker if needed
+    dropped <- if (nrow(smd_row) > 0) smd_row$smd_sites_dropped[1] else NA_character_
+    has_footnote <- !is.na(dropped) && nchar(trimws(dropped)) > 0
+
+    if (has_footnote) {
+      marker <- paste0("[", footnote_counter, "]")
+      footnotes[[length(footnotes) + 1]] <- data.table(
+        marker   = marker,
+        variable = v,
+        note     = paste0(
+          "SMD estimated from ", smd_row$smd_k_sites[1], " of ", length(unique(long$site_id)),
+          " site(s); excluded: ", dropped
+        )
+      )
+      footnote_counter <- footnote_counter + 1L
+      # Append marker to SMD text if it exists, otherwise the marker alone
+      # so it's clear an SMD was attempted but came back NA
+      smd_text <- if (!is.na(smd_text)) {
+        paste0(smd_text, " ", marker)
+      } else {
+        paste0("NA ", marker)
+      }
+    }
+
+    if (var_type == "continuous") {
+      hdr <- as.data.table(c(
+        list(Variable = v),
+        blank_cells(),
+        setNames(list(smd_text, i2_text), c(smd_col_name, i2_col_name))
+      ))
+      body_rows[[length(body_rows) + 1]] <- hdr
+
+      val_cells <- lapply(ordered_cols, function(g) {
+        cell <- var_long[group == g & statistic == "mean_sd", formatted]
+        if (length(cell) == 0) NA_character_ else cell[1]
+      })
+      val_row <- as.data.table(c(
+        list(Variable = "  Pooled Mean (SD)"),
+        setNames(val_cells, ordered_cols),
+        setNames(list(NA_character_, NA_character_), c(smd_col_name, i2_col_name))
+      ))
+      body_rows[[length(body_rows) + 1]] <- val_row
+
+    } else if (var_type == "categorical") {
+      hdr <- as.data.table(c(
+        list(Variable = paste0(v, ", No. (%)")),
+        blank_cells(),
+        setNames(list(smd_text, i2_text), c(smd_col_name, i2_col_name))
+      ))
+      body_rows[[length(body_rows) + 1]] <- hdr
+
+      lvl_rows <- var_long[!is.na(level), unique(level)]
+      for (lev in lvl_rows) {
+        lr_cells <- lapply(ordered_cols, function(g) {
+          cell <- var_long[group == g & level == lev & statistic == "n_pct", formatted]
+          if (length(cell) == 0) NA_character_ else cell[1]
+        })
+        lr <- as.data.table(c(
+          list(Variable = paste0("  ", lev)),
+          setNames(lr_cells, ordered_cols),
+          setNames(list(NA_character_, NA_character_), c(smd_col_name, i2_col_name))
+        ))
+        body_rows[[length(body_rows) + 1]] <- lr
+      }
+    }
+  }
+
+  # ---- Footnote block ----------------------------------------------------
+  # Only added if at least one variable had dropped sites
+  if (length(footnotes) > 0) {
+    footnote_dt <- rbindlist(footnotes, fill = TRUE, use.names = TRUE)
+
+    # Blank separator row to visually offset footnotes from table body
+    separator <- as.data.table(c(
+      list(Variable = ""),
+      setNames(as.list(rep(NA_character_, length(ordered_cols))), ordered_cols),
+      setNames(list(NA_character_, NA_character_), c(smd_col_name, i2_col_name))
+    ))
+
+    footnote_rows <- lapply(seq_len(nrow(footnote_dt)), function(i) {
+      as.data.table(c(
+        list(Variable = paste0(footnote_dt$marker[i], " ", footnote_dt$note[i])),
+        setNames(as.list(rep(NA_character_, length(ordered_cols))), ordered_cols),
+        setNames(list(NA_character_, NA_character_), c(smd_col_name, i2_col_name))
+      ))
+    })
+
+    rbindlist(
+      c(list(header_row), body_rows, list(separator), footnote_rows),
+      fill = TRUE, use.names = TRUE
+    )
+  } else {
+    rbindlist(c(list(header_row), body_rows), fill = TRUE, use.names = TRUE)
+  }
+}
+
+
+# =============================================================================
+# RUN
+# =============================================================================
+run_env <- new.env(parent = emptyenv())
+run_env$extraction_log  <- list()
+run_env$suppression_log <- list()
+
+for (i in seq_len(nrow(sedation_tables))) {
+  row <- sedation_tables[i]
+  pool_one_table(
+    cohort_name        = row$cohort_name,
+    by_var             = row$by_var,
+    reference_level    = row$reference_level,
+    site_dirs          = site_dirs,
+    pooled_min_n       = pooled_min_n,
+    use_random_effects = use_random_effects,
+    run_env            = run_env
+  )
+}
+
+# Persist logs
+extraction_dt  <- rbindlist(run_env$extraction_log,  fill = TRUE, use.names = TRUE)
+suppression_dt <- rbindlist(run_env$suppression_log, fill = TRUE, use.names = TRUE)
+fwrite(extraction_dt,
+       file.path(pooled_output_dir, "sedation_pooled_table1_extraction_log.csv"))
+fwrite(suppression_dt,
+       file.path(pooled_output_dir, "sedation_pooled_table1_suppression_log.csv"))
+
+message("\n=== DONE ===")
+message("Wrote ", nrow(sedation_tables) * 2, " table CSVs and 2 logs to:")
+message("  ", pooled_output_dir)
