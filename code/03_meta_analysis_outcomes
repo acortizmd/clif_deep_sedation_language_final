@@ -467,7 +467,7 @@ build_combined_or <- function(df, digits = 6, method = "REML") {
 ################################################################################
 # Dispatcher: routes to lm or glm pipeline based on model_type column
 ################################################################################
-build_combined <- function(df, method_lm = "ML", method_or = "REML", digits = 6) {
+build_combined <- function(df, method_lm = "REML", method_or = "REML", digits = 6) {
   if (is.null(df) || nrow(df) == 0) return(NULL)
   model_type <- unique(df$model_type)
 
