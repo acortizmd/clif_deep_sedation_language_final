@@ -1,0 +1,1517 @@
+---
+title: "Disparities in Sedation Practice and Neuromuscular Blockade Use by Patient Preferred Language"
+author: "Alex Ortiz"
+date: "June 2026"
+output: html_document
+---
+
+# 1. Setup: packages, paths, directories
+```{r setup}
+packages <- c(
+  "tidyverse", "zoo", "data.table", "dplyr", "lubridate", "tidyr", "fst", "arrow",
+  "table1", "lme4", "metafor", "yaml", "pscl", "MASS", "htmltools", "car",
+  "WeightIt", "MatchIt", "purrr", "survival", "mediation", "cmprsk", "gfoRmula",
+  "nnet", "medflex", "bruceR", "survey", "ipw", "geepack", "readr", "collapse",
+  "stringr", "rprojroot", "tableone", "lmtest", "broom", "sandwich",
+  "pROC", "ResourceSelection"
+)
+install_if_missing <- function(package) {
+  if (!require(package, character.only = TRUE)) {
+    install.packages(package, dependencies = TRUE)
+    library(package, character.only = TRUE)
+  }
+}
+sapply(packages, install_if_missing)
+
+library(data.table)
+library(dplyr)
+library(zoo)        # na.locf
+library(lubridate)
+library(tidyr)
+library(fst)
+library(arrow)
+library(table1)
+library(metafor)
+library(yaml)
+library(htmltools)
+library(MASS)
+library(pscl)
+library(car)
+library(stringr)
+library(rprojroot)
+library(tableone)
+library(lmtest)
+library(broom)
+library(sandwich)
+library(pROC)
+library(ResourceSelection)
+
+# ---- Paths ------------------------------------------------------------------
+project_root <- file.path(
+  find_root(rprojroot::has_dir("deep_sedation_language_final")),
+  "deep_sedation_language_final"
+)
+
+config_dir <- file.path(project_root, "config")
+knitr::opts_knit$set(root.dir = config_dir)
+
+config_file <- c(
+  file.path(config_dir, "deep_sedation_language_config.yaml"),
+  file.path(config_dir, "deep_sedation_language_config.yml")
+)
+config_file <- config_file[file.exists(config_file)]
+if (length(config_file) == 0) stop("No config file found (.yaml or .yml)")
+config <- yaml::read_yaml(config_file[1])
+
+data_dir    <- config$data_dir
+local_dir   <- config$local_dir
+output_dir  <- file.path(local_dir, "output/")
+intermediate_dir <- file.path(local_dir, "intermediate_data_DO_NOT_UPLOAD/")
+final_data_dir   <- file.path(output_dir, "FINAL_DATA_UPLOAD_ME/")
+rerun_data_dir   <- file.path(output_dir, "RERUN_DATA_UPLOAD_ME/")
+rerun_tables_dir <- file.path(rerun_data_dir, "rerun_tables")
+rerun_final_data <- file.path(rerun_data_dir, "rerun_data")
+
+cohort_characteristics <- file.path(final_data_dir, "cohort_characteristics/")
+
+sedation_project      <- file.path(final_data_dir, "sedation_project/")
+sedation_tables_dir   <- file.path(sedation_project, "final_tables/")
+sedation_final_data   <- file.path(sedation_project, "final_data/")
+sedation_sensitivity  <- file.path(sedation_final_data, "sensitivity_analyses/")
+sedation_secondary    <- file.path(sedation_final_data, "secondary_analyses/")
+sedation_exploratory  <- file.path(sedation_final_data, "exploratory_analyses/")
+sedation_subgroup     <- file.path(sedation_final_data, "subgroup_analyses/")
+
+file_type   <- config$file_type
+institution <- config$institution
+time_zone   <- config$time_zone
+
+dirs_to_create <- c(
+  output_dir, intermediate_dir, final_data_dir, cohort_characteristics,
+  sedation_project, sedation_tables_dir, sedation_final_data, sedation_sensitivity,
+  sedation_secondary, sedation_exploratory, sedation_subgroup,
+  rerun_data_dir, rerun_tables_dir, rerun_final_data
+)
+for (dir in dirs_to_create) dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# 2. Data ingestion
+
+## 2a. Timestamp-normalizing reader used before hospitalization blocks exist
+```{r read-data-start}
+# Minimal reader (no hosp_map remapping yet) used only to build the
+# hospitalization-block crosswalk below.
+read_data_start <- function(file_path, select = NULL) {
+  if (grepl("\\.csv$|\\.csv\\.gz$", file_path)) {
+    dt <- fread(file_path, select = select)
+  } else if (grepl("\\.parquet$", file_path)) {
+    dt <- if (is.null(select)) arrow::read_parquet(file_path) else arrow::read_parquet(file_path, col_select = all_of(select))
+  } else if (grepl("\\.fst$", file_path)) {
+    dt <- if (is.null(select)) fst::read_fst(file_path) else fst::read_fst(file_path, columns = all_of(select))
+  } else {
+    stop("Unsupported file format. Only CSV, Parquet, and FST are supported.")
+  }
+  dt <- data.table::as.data.table(dt)
+
+  dttm_cols <- names(dt)[grepl("dttm$", names(dt))]
+  local_tz  <- time_zone
+  message("Using timezone: ", local_tz)
+
+  for (var in dttm_cols) {
+    col <- dt[[var]]
+    if (inherits(col, "POSIXct")) {
+      existing_tz <- attr(col, "tzone")
+      if (!is.null(existing_tz) && nzchar(existing_tz) && existing_tz == local_tz) next
+      if (is.null(existing_tz) || !nzchar(existing_tz)) {
+        dt[, (var) := lubridate::force_tz(get(var), tzone = local_tz)]; next
+      }
+      if (existing_tz %in% c("UTC", "GMT")) {
+        dt[, (var) := lubridate::with_tz(get(var), tzone = local_tz)]; next
+      }
+      warning("tzone for ", var, " is '", existing_tz, "', differs from config; leaving as-is.")
+      next
+    }
+    if (inherits(col, "Date")) {
+      dt[, (var) := lubridate::force_tz(as.POSIXct(get(var)), tzone = local_tz)]; next
+    }
+    raw_vec <- if (is.factor(col)) as.character(col) else col
+    suppressWarnings(parsed <- lubridate::ymd_hms(raw_vec, quiet = TRUE))
+    bad_idx <- is.na(parsed) & !is.na(raw_vec) & nzchar(trimws(raw_vec))
+    if (any(bad_idx)) {
+      suppressWarnings(parsed_date <- lubridate::ymd(raw_vec[bad_idx], quiet = TRUE))
+      parsed[bad_idx] <- as.POSIXct(parsed_date)
+    }
+    dt[, (var) := lubridate::force_tz(parsed, tzone = local_tz)]
+  }
+  dt %>% glimpse()
+  return(dt)
+}
+```
+
+## 2b. Collapse linked hospitalizations into chronological encounter blocks
+```{r hosp-map}
+# Builds `hosp_map`, a crosswalk used by read_data() below to remap
+# hospitalization_id (and admission/discharge fields) for encounters that are
+# really one continuous hospitalization split across adjacent records
+# (admission within 6 hours of a prior discharge).
+clif_hospitalization_start <-
+  read_data_start(paste0(data_dir, "clif_hospitalization", file_type)) |>
+  dplyr::select(hospitalization_id, admission_dttm, discharge_dttm, age_at_admission,
+                patient_id, discharge_name, discharge_category) |>
+  mutate(across(where(is.factor), as.character)) |>
+  mutate(across(where(is.character), str_to_lower)) |>
+  as.data.table()
+
+hospital_blocks <- clif_hospitalization_start[, .(patient_id, hospitalization_id, admission_dttm, discharge_dttm)]
+setorder(hospital_blocks, patient_id, admission_dttm)
+
+hospital_blocks[, next_diff_time := as.numeric(difftime(
+  shift(admission_dttm, type = "lead"), discharge_dttm, units = "hours"
+)), by = patient_id]
+hospital_blocks[, prev_diff_time := as.numeric(difftime(
+  admission_dttm, shift(discharge_dttm, type = "lag"), units = "hours"
+)), by = patient_id]
+hospital_blocks[, linked := as.integer(next_diff_time < 6 | prev_diff_time < 6)]
+
+hospital_blocks[, link_group := {
+  is_new_group <- is.na(shift(linked)) | linked == 0 |
+                  (linked == 1 & (is.na(prev_diff_time) | prev_diff_time >= 6))
+  cumsum(is_new_group)
+}, by = patient_id]
+
+clif_hospitalization_start <- hospital_blocks[clif_hospitalization_start, on = .(patient_id, hospitalization_id)]
+clif_hospitalization_start[is.na(linked), link_group := .I]
+clif_hospitalization_start[, encounter_block := .GRP, by = .(patient_id, link_group)]
+
+clif_hospitalization <- clif_hospitalization_start[
+  , .(
+    hospitalization_id = hospitalization_id[1],
+    age_at_admission    = age_at_admission[1],
+    admission_dttm      = admission_dttm[1],
+    discharge_dttm      = discharge_dttm[.N],
+    discharge_name      = discharge_name[.N],
+    discharge_category   = discharge_category[.N]
+  ), by = .(patient_id, encounter_block)
+][, clif_hospitalizations_joined_id := .I]
+
+hosp_map <- clif_hospitalization_start[
+  clif_hospitalization, on = .(patient_id, encounter_block),
+  .(
+    old_hosp_id              = x.hospitalization_id,
+    new_hosp_id              = clif_hospitalizations_joined_id,
+    final_admit              = i.admission_dttm,
+    final_discharge          = i.discharge_dttm,
+    final_discharge_name     = i.discharge_name,
+    final_discharge_category = i.discharge_category
+  )
+]
+```
+
+## 2c. General CLIF table reader (remaps via hosp_map, normalizes timestamps)
+```{r read-data}
+read_data <- function(file_path, select = NULL) {
+  if (grepl("\\.csv$|\\.csv\\.gz$", file_path)) {
+    dt <- data.table::fread(file_path, select = select)
+  } else if (grepl("\\.parquet$", file_path)) {
+    dt <- if (is.null(select)) arrow::read_parquet(file_path) else arrow::read_parquet(file_path, col_select = tidyselect::all_of(select))
+  } else if (grepl("\\.fst$", file_path)) {
+    dt <- if (is.null(select)) fst::read_fst(file_path) else fst::read_fst(file_path, columns = tidyselect::all_of(select))
+  } else {
+    stop("Unsupported file format. Only CSV, Parquet, and FST are supported.")
+  }
+  dt <- data.table::as.data.table(dt)
+
+  if (exists("hosp_map", envir = .GlobalEnv) && "hospitalization_id" %in% names(dt)) {
+    hm <- data.table::as.data.table(get("hosp_map", envir = .GlobalEnv))
+    if (!"old_hosp_id" %in% names(hm)) stop("hosp_map missing old_hosp_id")
+    hm[, old_hosp_id := as.character(old_hosp_id)]
+    if ("new_hosp_id" %in% names(hm)) hm[, new_hosp_id := as.character(new_hosp_id)]
+    dt[, hospitalization_id := as.character(hospitalization_id)]
+
+    has_dates <- all(c("admission_dttm", "discharge_dttm") %in% names(dt))
+    dt <- hm[dt, on = .(old_hosp_id = hospitalization_id)]
+    dt[, hospitalization_id := data.table::fcoalesce(new_hosp_id, old_hosp_id)]
+    if (has_dates) {
+      if ("final_admit"              %in% names(dt)) dt[, admission_dttm     := data.table::fcoalesce(final_admit, admission_dttm)]
+      if ("final_discharge"          %in% names(dt)) dt[, discharge_dttm     := data.table::fcoalesce(final_discharge, discharge_dttm)]
+      if ("final_discharge_name"     %in% names(dt)) dt[, discharge_name     := data.table::fcoalesce(final_discharge_name, discharge_name)]
+      if ("final_discharge_category" %in% names(dt)) dt[, discharge_category := data.table::fcoalesce(final_discharge_category, discharge_category)]
+    }
+    drop_cols <- intersect(c("new_hosp_id", "old_hosp_id", "final_admit", "final_discharge",
+                             "final_discharge_name", "final_discharge_category"), names(dt))
+    if (length(drop_cols)) dt[, (drop_cols) := NULL]
+  }
+
+  dttm_cols <- names(dt)[grepl("dttm$", names(dt))]
+  local_tz  <- time_zone
+  for (var in dttm_cols) {
+    col <- dt[[var]]
+    if (inherits(col, "POSIXct")) {
+      existing_tz <- attr(col, "tzone")
+      if (!is.null(existing_tz) && nzchar(existing_tz) && existing_tz == local_tz) next
+      if (is.null(existing_tz) || !nzchar(existing_tz)) { dt[, (var) := lubridate::force_tz(get(var), tzone = local_tz)]; next }
+      if (existing_tz %in% c("UTC", "GMT")) { dt[, (var) := lubridate::with_tz(get(var), tzone = local_tz)]; next }
+      warning("tzone for ", var, " is '", existing_tz, "', differs from config; leaving as-is."); next
+    }
+    if (inherits(col, "Date")) {
+      if (identical(var, "death_dttm")) {
+        dt[, (var) := lubridate::force_tz(as.POSIXct(get(var)) + lubridate::hours(23) + lubridate::minutes(59), tzone = local_tz)]
+      } else {
+        dt[, (var) := lubridate::force_tz(as.POSIXct(get(var)), tzone = local_tz)]
+      }
+      next
+    }
+    raw_vec <- if (is.factor(col)) as.character(col) else col
+    suppressWarnings(parsed <- lubridate::ymd_hms(raw_vec, quiet = TRUE))
+    bad_idx <- is.na(parsed) & !is.na(raw_vec) & nzchar(trimws(raw_vec))
+    if (any(bad_idx)) {
+      suppressWarnings(parsed_date <- lubridate::ymd(raw_vec[bad_idx], quiet = TRUE))
+      offset <- if (identical(var, "death_dttm")) lubridate::hours(23) + lubridate::minutes(59) else 0
+      parsed[bad_idx] <- as.POSIXct(parsed_date) + offset
+    }
+    dt[, (var) := lubridate::force_tz(parsed, tzone = local_tz)]
+  }
+  if (nrow(dt) > 0) utils::str(head(dt))
+  return(dt)
+}
+
+# Hospitalization (cleaned/collapsed) and ADT, used to derive hospital_type
+hospitalization <- as.data.table(read_data(paste0(data_dir, "clif_hospitalization", file_type)))
+hospitalization <- unique(hospitalization, by = "hospitalization_id")
+hospitalization <- hospitalization[!is.na(admission_dttm) & !is.na(discharge_dttm) & discharge_dttm >= admission_dttm]
+hospitalization[, admission_type_category := tolower(admission_type_category)]
+hospitalization[, discharge_category := tolower(discharge_category)]
+
+adt <- as.data.table(read_data(
+  paste0(data_dir, "clif_adt", file_type),
+  select = c("hospitalization_id", "hospital_id", "hospital_type", "in_dttm", "out_dttm",
+             "location_category", "location_type")
+))
+setorder(adt, hospitalization_id, in_dttm)
+
+hospital_id_type_final <- adt[
+  , .N, by = .(hospital_id, hospital_type)
+][order(hospital_id, -N)][, .SD[1], by = hospital_id]
+```
+
+## 2d. Analytic file, language counts, hospital_type merge
+```{r upload-data}
+total_cohort <- read_parquet(paste0(intermediate_dir, "analytic_file", institution, ".parquet"))
+setDT(total_cohort)
+total_cohort[race_category == "asian", race_category := "other/unknown"]
+total_cohort[, observation_year := as.double(observation_year)]
+
+language_data <- fread(paste0(cohort_characteristics, "/", institution, "_hospital_system_language_counts", ".csv"))
+setDT(language_data)
+
+# Add hospital_type derived from ADT above
+total_cohort <- hospital_id_type_final[total_cohort, on = "hospital_id"]
+total_cohort[, N := NULL]
+
+# Full covariate set used for the primary/descriptive table1s throughout the
+# sedation project. A narrower set is used later, locally, for a couple of
+# supplementary rerun tables (noted at point of use).
+cat_vars <- c("sex_category", "ethnicity_category", "race_category", "hospital_id",
+              "icu_imv", "location_of_intubation", "admission_type_category",
+              "arf_flag", "aHrf_flag")
+cont_vars <- c("age_at_admission", "bmi", "elixhauser_score", "SVM_SCORE", "laps2",
+               "time_to_first_rass", "rass_frequency_hrs", "observation_year",
+               "time_from_begin_imv_to_icu_hours")
+```
+
+# 3. Table1 (federated descriptive + pairwise comparison) functions
+```{r table1-functions}
+make_table1_federated <- function(dt, cat_vars = NULL, cont_vars = NULL, by = NULL, site_name = NA_character_) {
+  dt <- as.data.table(copy(dt))
+  out_list <- list()
+
+  if (!is.null(cat_vars) && length(cat_vars) > 0) {
+    for (v in cat_vars) {
+      if (!is.null(by)) {
+        tmp <- dt[, .(n = .N), by = c(by, v)]
+        totals <- dt[, .(N = .N), by = by]
+        tmp <- merge(tmp, totals, by = by, all.x = TRUE)
+        setnames(tmp, old = by, new = "group")
+        setnames(tmp, old = v, new = "level")
+        tmp[, `:=`(site = site_name, variable = v, variable_type = "categorical",
+                   level = as.character(level), pct = 100 * n / N,
+                   mean = NA_real_, sd = NA_real_, median = NA_real_, p25 = NA_real_, p75 = NA_real_)]
+      } else {
+        tmp <- dt[, .(n = .N), by = v]
+        total_n <- nrow(dt)
+        setnames(tmp, old = v, new = "level")
+        tmp[, `:=`(site = site_name, group = "overall", variable = v, variable_type = "categorical",
+                   level = as.character(level), N = total_n, pct = 100 * n / N,
+                   mean = NA_real_, sd = NA_real_, median = NA_real_, p25 = NA_real_, p75 = NA_real_)]
+      }
+      tmp <- tmp[, .(site, group, variable, variable_type, level, n, N, pct, mean, sd, median, p25, p75)]
+      out_list[[paste0("cat_", v)]] <- tmp
+    }
+  }
+
+  if (!is.null(cont_vars) && length(cont_vars) > 0) {
+    for (v in cont_vars) {
+      if (!is.null(by)) {
+        tmp <- dt[, .(
+          n = sum(!is.na(get(v))), N = .N, pct = NA_real_,
+          mean   = as.numeric(if (all(is.na(get(v)))) NA_real_ else mean(get(v), na.rm = TRUE)),
+          sd     = as.numeric(if (sum(!is.na(get(v))) <= 1) NA_real_ else sd(get(v), na.rm = TRUE)),
+          median = as.numeric(if (all(is.na(get(v)))) NA_real_ else median(get(v), na.rm = TRUE)),
+          p25    = as.numeric(if (all(is.na(get(v)))) NA_real_ else quantile(get(v), 0.25, na.rm = TRUE)),
+          p75    = as.numeric(if (all(is.na(get(v)))) NA_real_ else quantile(get(v), 0.75, na.rm = TRUE))
+        ), by = by]
+        setnames(tmp, old = by, new = "group")
+        tmp[, `:=`(site = site_name, variable = v, variable_type = "continuous", level = NA_character_)]
+      } else {
+        tmp <- dt[, .(
+          n = sum(!is.na(get(v))), N = .N, pct = NA_real_,
+          mean   = as.numeric(if (all(is.na(get(v)))) NA_real_ else mean(get(v), na.rm = TRUE)),
+          sd     = as.numeric(if (sum(!is.na(get(v))) <= 1) NA_real_ else sd(get(v), na.rm = TRUE)),
+          median = as.numeric(if (all(is.na(get(v)))) NA_real_ else median(get(v), na.rm = TRUE)),
+          p25    = as.numeric(if (all(is.na(get(v)))) NA_real_ else quantile(get(v), 0.25, na.rm = TRUE)),
+          p75    = as.numeric(if (all(is.na(get(v)))) NA_real_ else quantile(get(v), 0.75, na.rm = TRUE))
+        )]
+        tmp[, `:=`(site = site_name, group = "overall", variable = v, variable_type = "continuous", level = NA_character_)]
+      }
+      tmp <- tmp[, .(site, group, variable, variable_type, level, n, N, pct, mean, sd, median, p25, p75)]
+      out_list[[paste0("cont_", v)]] <- tmp
+    }
+  }
+
+  out <- rbindlist(out_list, fill = TRUE, use.names = TRUE)
+  setcolorder(out, c("site", "group", "variable", "variable_type", "level", "n", "N", "pct", "mean", "sd", "median", "p25", "p75"))
+
+  # Censoring
+  out[variable_type == "categorical" & n < 10, `:=`(pct = NA_real_)]
+  out[variable_type == "categorical", n_censored := ifelse(!is.na(n) & n < 10, "<10", as.character(n))]
+  out[variable_type == "categorical" & n < 10, `:=`(n = NA_real_, N = NA_real_)]
+  out[variable_type == "continuous" & n < 10, `:=`(mean = NA_real_, sd = NA_real_, median = NA_real_, p25 = NA_real_, p75 = NA_real_)]
+  out[variable_type == "continuous", n_censored := ifelse(!is.na(n) & n < 10, "<10", as.character(n))]
+  out[variable_type == "continuous" & n < 10, `:=`(n = NA_real_, N = NA_real_)]
+
+  # Complementary suppression
+  cat_out <- out[variable_type == "categorical"]
+  if (nrow(cat_out) > 0) {
+    suppressed_combos <- unique(cat_out[n_censored == "<10", .(variable, group)])
+    if (nrow(suppressed_combos) > 0) {
+      suppressed_combos[, suppress_flag := TRUE]
+      out <- merge(out, suppressed_combos, by = c("variable", "group"), all.x = TRUE)
+      out[variable_type == "categorical" & !is.na(suppress_flag),
+          `:=`(pct = NA_real_, N = NA_real_, n_censored = ifelse(n_censored == "<10", "<10", "suppressed"), n = NA_real_)]
+      out[, suppress_flag := NULL]
+    }
+  }
+  cont_out <- out[variable_type == "continuous"]
+  if (nrow(cont_out) > 0) {
+    suppressed_cont_vars <- cont_out[n_censored == "<10", unique(variable)]
+    if (length(suppressed_cont_vars) > 0) {
+      out[variable_type == "continuous" & variable %in% suppressed_cont_vars,
+          `:=`(mean = NA_real_, sd = NA_real_, median = NA_real_, p25 = NA_real_, p75 = NA_real_,
+               N = NA_real_, n_censored = ifelse(n_censored == "<10", "<10", "suppressed"), n = NA_real_)]
+    }
+  }
+  return(out[])
+}
+
+make_table1_comparisons <- function(dt, by, cont_vars = NULL, cat_vars = NULL,
+                                    site_name = NA_character_, group_levels = NULL,
+                                    reference_level = NULL, fisher_if_expected_lt5 = TRUE) {
+  dt <- as.data.table(copy(dt))
+  if (!(by %in% names(dt))) stop(sprintf("Grouping variable '%s' not found in dt.", by))
+  dt <- dt[!is.na(get(by))]
+  dt[, (by) := as.character(get(by))]
+
+  observed_groups <- unique(dt[[by]])
+  observed_groups <- observed_groups[!is.na(observed_groups)]
+
+  if (!is.null(reference_level)) {
+    if (!reference_level %in% observed_groups) stop(sprintf("reference_level '%s' not found in data.", reference_level))
+    ref <- reference_level
+    comparators <- if (!is.null(group_levels)) group_levels[group_levels != ref] else sort(observed_groups[observed_groups != ref])
+  } else {
+    if (!is.null(group_levels)) {
+      if (length(group_levels) != 2) stop("group_levels must have length 2.")
+      ref <- group_levels[1]; comparators <- group_levels[2]
+    } else {
+      if (length(observed_groups) != 2) stop(sprintf("Found %s groups — supply reference_level for 3+ groups.", paste(observed_groups, collapse = ", ")))
+      grps <- sort(observed_groups); ref <- grps[1]; comparators <- grps[2]
+    }
+  }
+
+  calc_multilevel_smd <- function(x, group, g1, g2) {
+    dsub <- data.table(x = as.character(x), group = as.character(group))
+    dsub <- dsub[!is.na(group) & group %in% c(g1, g2)]
+    dsub[is.na(x), x := "missing"]
+    levs <- sort(unique(dsub$x))
+    if (length(levs) < 2) return(list(smd = NA_real_, smd_se = NA_real_))
+    ref_lev <- levs[1]; keep_levs <- levs[levs != ref_lev]
+    make_indicator_matrix <- function(vals, levels_keep) {
+      out <- sapply(levels_keep, function(lv) as.numeric(vals == lv))
+      if (is.null(dim(out))) { out <- matrix(out, ncol = 1); colnames(out) <- levels_keep }
+      out
+    }
+    x1 <- dsub[group == g1, x]; x2 <- dsub[group == g2, x]
+    n1 <- length(x1); n2 <- length(x2)
+    if (n1 < 2 || n2 < 2) return(list(smd = NA_real_, smd_se = NA_real_))
+    M1 <- make_indicator_matrix(x1, keep_levs); M2 <- make_indicator_matrix(x2, keep_levs)
+    p1 <- colMeans(M1); p2 <- colMeans(M2); d <- p2 - p1
+    S1 <- stats::cov(M1); S2 <- stats::cov(M2)
+    if (is.null(dim(S1))) S1 <- matrix(S1, nrow = 1, ncol = 1)
+    if (is.null(dim(S2))) S2 <- matrix(S2, nrow = 1, ncol = 1)
+    S_pooled <- (S1 + S2) / 2
+    S_inv <- try(solve(S_pooled), silent = TRUE)
+    if (inherits(S_inv, "try-error")) {
+      if (!requireNamespace("MASS", quietly = TRUE)) return(list(smd = NA_real_, smd_se = NA_real_))
+      S_inv <- try(MASS::ginv(S_pooled), silent = TRUE)
+      if (inherits(S_inv, "try-error")) return(list(smd = NA_real_, smd_se = NA_real_))
+    }
+    smd_val <- as.numeric(sqrt(t(d) %*% S_inv %*% d))
+    # Yang & Dalton (2012) variance approximation for multivariate SMD
+    k <- length(keep_levs)
+    smd_se_val <- sqrt((n1 + n2) / (n1 * n2) * k + smd_val^2 / (2 * (n1 + n2)))
+    list(smd = smd_val, smd_se = smd_se_val)
+  }
+
+  compare_continuous <- function(x, group, var_name, g1, g2, comparison_label) {
+    dsub <- data.table(x = x, group = group)
+    dsub <- dsub[!is.na(group)]
+    x1 <- dsub[group == g1, x]; x2 <- dsub[group == g2, x]
+    x1_nonmiss <- x1[!is.na(x1)]; x2_nonmiss <- x2[!is.na(x2)]
+    n1 <- length(x1_nonmiss); n2 <- length(x2_nonmiss)
+    mean1 <- if (n1 > 0) mean(x1_nonmiss) else NA_real_
+    mean2 <- if (n2 > 0) mean(x2_nonmiss) else NA_real_
+    sd1   <- if (n1 > 1) sd(x1_nonmiss) else NA_real_
+    sd2   <- if (n2 > 1) sd(x2_nonmiss) else NA_real_
+    med1  <- if (n1 > 0) median(x1_nonmiss) else NA_real_
+    med2  <- if (n2 > 0) median(x2_nonmiss) else NA_real_
+    p25_1 <- if (n1 > 0) as.numeric(quantile(x1_nonmiss, 0.25, na.rm = TRUE)) else NA_real_
+    p25_2 <- if (n2 > 0) as.numeric(quantile(x2_nonmiss, 0.25, na.rm = TRUE)) else NA_real_
+    p75_1 <- if (n1 > 0) as.numeric(quantile(x1_nonmiss, 0.75, na.rm = TRUE)) else NA_real_
+    p75_2 <- if (n2 > 0) as.numeric(quantile(x2_nonmiss, 0.75, na.rm = TRUE)) else NA_real_
+
+    estimate <- NA_real_; ci_lower <- NA_real_; ci_upper <- NA_real_; p_value <- NA_real_; test_used <- NA_character_
+    if (n1 >= 2 && n2 >= 2) {
+      tt <- try(t.test(x2_nonmiss, x1_nonmiss), silent = TRUE)
+      if (!inherits(tt, "try-error")) {
+        estimate <- unname(mean2 - mean1); ci_lower <- unname(tt$conf.int[1]); ci_upper <- unname(tt$conf.int[2])
+        p_value <- tt$p.value; test_used <- "welch_t_test"
+      }
+    }
+    pooled_sd <- NA_real_; smd <- NA_real_; smd_se <- NA_real_
+    if (n1 >= 2 && n2 >= 2 && !is.na(sd1) && !is.na(sd2)) {
+      pooled_sd <- sqrt(((n1 - 1) * sd1^2 + (n2 - 1) * sd2^2) / (n1 + n2 - 2))
+      if (!is.na(pooled_sd) && pooled_sd > 0) {
+        smd <- (mean2 - mean1) / pooled_sd
+        smd_se <- sqrt((n1 + n2) / (n1 * n2) + smd^2 / (2 * (n1 + n2)))  # Hedges large-sample SE
+      }
+    }
+    data.table(
+      site = site_name, variable = var_name, variable_type = "continuous",
+      comparison = comparison_label, level = NA_character_,
+      group1 = g1, group2 = g2, group1_n = n1, group2_n = n2,
+      group1_mean = mean1, group2_mean = mean2, group1_sd = sd1, group2_sd = sd2,
+      group1_median = med1, group2_median = med2, group1_p25 = p25_1, group2_p25 = p25_2,
+      group1_p75 = p75_1, group2_p75 = p75_2,
+      statistic = "mean_difference", estimate = estimate, ci_lower = ci_lower, ci_upper = ci_upper, p_value = p_value,
+      smd = smd, smd_se = smd_se, effect_measure = "mean_difference", test = test_used, note = NA_character_
+    )
+  }
+
+  compare_categorical <- function(x, group, var_name, g1, g2, comparison_label) {
+    dsub <- data.table(x = x, group = group)
+    dsub <- dsub[!is.na(group)]
+    dsub[, x := as.character(x)]
+    dsub[is.na(x), x := "missing"]
+
+    tab <- table(dsub$x, dsub$group)
+    needed_cols <- c(g1, g2)
+    if (!all(needed_cols %in% colnames(tab))) {
+      full_tab <- matrix(0, nrow = nrow(tab), ncol = 2, dimnames = list(rownames(tab), needed_cols))
+      common_cols <- intersect(colnames(tab), needed_cols)
+      full_tab[, common_cols] <- tab[, common_cols, drop = FALSE]
+      tab <- full_tab
+    } else {
+      tab <- tab[, needed_cols, drop = FALSE]
+    }
+
+    n_levels <- nrow(tab)
+    n1 <- sum(tab[, g1]); n2 <- sum(tab[, g2])
+    overall_smd_result <- calc_multilevel_smd(dsub$x, dsub$group, g1, g2)
+    overall_smd <- overall_smd_result$smd; overall_smd_se <- overall_smd_result$smd_se
+
+    p_value <- NA_real_; test_used <- NA_character_
+    if (n_levels >= 1) {
+      chisq_try <- try(chisq.test(tab, correct = FALSE), silent = TRUE)
+      if (!inherits(chisq_try, "try-error")) {
+        expected <- chisq_try$expected
+        if (fisher_if_expected_lt5 && any(expected < 5)) {
+          fisher_try <- try(fisher.test(tab), silent = TRUE)
+          if (!inherits(fisher_try, "try-error")) { p_value <- fisher_try$p.value; test_used <- "fisher_exact" }
+          else { p_value <- chisq_try$p.value; test_used <- "chi_square" }
+        } else { p_value <- chisq_try$p.value; test_used <- "chi_square" }
+      }
+    }
+
+    out <- data.table(
+      site = site_name, variable = var_name, variable_type = "categorical",
+      comparison = comparison_label, level = NA_character_,
+      group1 = g1, group2 = g2, group1_n = n1, group2_n = n2,
+      group1_mean = NA_real_, group2_mean = NA_real_, group1_sd = NA_real_, group2_sd = NA_real_,
+      group1_median = NA_real_, group2_median = NA_real_, group1_p25 = NA_real_, group2_p25 = NA_real_,
+      group1_p75 = NA_real_, group2_p75 = NA_real_,
+      statistic = "overall_difference", estimate = NA_real_, ci_lower = NA_real_, ci_upper = NA_real_, p_value = p_value,
+      smd = overall_smd, smd_se = overall_smd_se, effect_measure = "categorical_smd", test = test_used, note = NA_character_
+    )
+
+    if (n_levels == 2) {
+      levels_x <- rownames(tab); ref_level <- levels_x[1]; target_level <- levels_x[2]
+      a <- as.numeric(tab[target_level, g2]); b <- as.numeric(tab[ref_level, g2])
+      c <- as.numeric(tab[target_level, g1]); d <- as.numeric(tab[ref_level, g1])
+      p1 <- if ((c + d) > 0) c / (c + d) else NA_real_
+      p2 <- if ((a + b) > 0) a / (a + b) else NA_real_
+      rd <- if (!is.na(p1) && !is.na(p2)) p2 - p1 else NA_real_
+      rd_se <- if (!is.na(p1) && !is.na(p2) && (c + d) > 0 && (a + b) > 0)
+        sqrt((p1 * (1 - p1) / (c + d)) + (p2 * (1 - p2) / (a + b))) else NA_real_
+      rd_lcl <- if (!is.na(rd_se)) rd - 1.96 * rd_se else NA_real_
+      rd_ucl <- if (!is.na(rd_se)) rd + 1.96 * rd_se else NA_real_
+      pooled_p <- if (!is.na(p1) && !is.na(p2)) (p1 + p2) / 2 else NA_real_
+      smd_binary <- if (!is.na(pooled_p) && pooled_p > 0 && pooled_p < 1) (p2 - p1) / sqrt(pooled_p * (1 - pooled_p)) else NA_real_
+      n1_bin <- c + d; n2_bin <- a + b
+      smd_binary_se <- if (!is.na(smd_binary) && n1_bin > 1 && n2_bin > 1)
+        sqrt((n1_bin + n2_bin) / (n1_bin * n2_bin) + smd_binary^2 / (2 * (n1_bin + n2_bin))) else NA_real_
+
+      out_rd <- data.table(
+        site = site_name, variable = var_name, variable_type = "categorical",
+        comparison = comparison_label, level = target_level,
+        group1 = g1, group2 = g2, group1_n = n1, group2_n = n2,
+        group1_mean = p1, group2_mean = p2, group1_sd = NA_real_, group2_sd = NA_real_,
+        group1_median = NA_real_, group2_median = NA_real_, group1_p25 = NA_real_, group2_p25 = NA_real_,
+        group1_p75 = NA_real_, group2_p75 = NA_real_,
+        statistic = "risk_difference", estimate = rd, ci_lower = rd_lcl, ci_upper = rd_ucl, p_value = p_value,
+        smd = smd_binary, smd_se = smd_binary_se, effect_measure = "risk_difference", test = test_used,
+        note = sprintf("Binary categorical variable. level='%s' treated as event.", target_level)
+      )
+      out <- rbind(out, out_rd, fill = TRUE)
+    } else if (n_levels > 2) {
+      out[, note := "Multi-level categorical variable: overall p-value and omnibus SMD reported; CI not populated."]
+    }
+    out
+  }
+
+  all_comparisons <- lapply(comparators, function(comp) {
+    g1 <- ref; g2 <- comp
+    comparison_label <- paste0(by, ": ", g2, " vs ", g1)
+    dt_pair <- dt[get(by) %in% c(g1, g2)]
+    out_list <- list()
+    if (!is.null(cont_vars)) {
+      for (v in cont_vars) {
+        if (!(v %in% names(dt_pair))) { warning(sprintf("'%s' not found. Skipping.", v)); next }
+        out_list[[paste0("cont_", v)]] <- compare_continuous(dt_pair[[v]], dt_pair[[by]], v, g1, g2, comparison_label)
+      }
+    }
+    if (!is.null(cat_vars)) {
+      for (v in cat_vars) {
+        if (!(v %in% names(dt_pair))) { warning(sprintf("'%s' not found. Skipping.", v)); next }
+        out_list[[paste0("cat_", v)]] <- compare_categorical(dt_pair[[v]], dt_pair[[by]], v, g1, g2, comparison_label)
+      }
+    }
+    rbindlist(out_list, fill = TRUE, use.names = TRUE)
+  })
+  out <- rbindlist(all_comparisons, fill = TRUE, use.names = TRUE)
+
+  # Censoring
+  out[, group1_n_censored := ifelse(group1_n < 10, "<10", as.character(group1_n))]
+  out[, group2_n_censored := ifelse(group2_n < 10, "<10", as.character(group2_n))]
+  out[group1_n < 10 | group2_n < 10,
+      `:=`(estimate = NA_real_, ci_lower = NA_real_, ci_upper = NA_real_, p_value = NA_real_,
+           smd = NA_real_, smd_se = NA_real_, group1_mean = NA_real_, group2_mean = NA_real_,
+           group1_sd = NA_real_, group2_sd = NA_real_, group1_median = NA_real_, group2_median = NA_real_,
+           group1_p25 = NA_real_, group2_p25 = NA_real_, group1_p75 = NA_real_, group2_p75 = NA_real_,
+           note = "Suppressed: cell size < 10")]
+  out[group1_n < 10, group1_n := NA_real_]
+  out[group2_n < 10, group2_n := NA_real_]
+
+  # Complementary suppression across comparisons for the same variable
+  suppressed_vars <- out[group1_n_censored == "<10" | group2_n_censored == "<10", unique(variable)]
+  if (length(suppressed_vars) > 0) {
+    out[variable %in% suppressed_vars,
+        `:=`(estimate = NA_real_, ci_lower = NA_real_, ci_upper = NA_real_, p_value = NA_real_, smd = NA_real_,
+             group1_mean = NA_real_, group2_mean = NA_real_, group1_sd = NA_real_, group2_sd = NA_real_,
+             group1_median = NA_real_, group2_median = NA_real_, group1_p25 = NA_real_, group2_p25 = NA_real_,
+             group1_p75 = NA_real_, group2_p75 = NA_real_,
+             group1_n_censored = ifelse(group1_n_censored == "<10", "<10", "suppressed"),
+             group2_n_censored = ifelse(group2_n_censored == "<10", "<10", "suppressed"),
+             group1_n = NA_real_, group2_n = NA_real_,
+             note = ifelse(is.na(note) | note == "", "Suppressed: complementary cell size < 10", note))]
+  }
+
+  desired_order <- c("site", "variable", "variable_type", "comparison", "level",
+                     "group1", "group2", "group1_n", "group1_n_censored", "group2_n", "group2_n_censored",
+                     "group1_mean", "group2_mean", "group1_sd", "group2_sd", "group1_median", "group2_median",
+                     "group1_p25", "group2_p25", "group1_p75", "group2_p75",
+                     "statistic", "estimate", "ci_lower", "ci_upper", "p_value", "smd", "smd_se", "effect_measure", "test", "note")
+  existing_order <- desired_order[desired_order %in% names(out)]
+  setcolorder(out, existing_order)
+  return(out[])
+}
+
+# ---- Logging + safety wrappers -----------------------------------------------
+table1_log <- data.table(
+  project = character(), table_name = character(), cohort_name = character(),
+  by_var = character(), table_type = character(), n_rows = integer(), n_groups = integer(),
+  status = character(), reason = character(), output_file = character()
+)
+
+make_table1_safe <- function(dt, cat_vars, cont_vars, by, site_name, output_path, table_name, cohort_name, project = NA_character_) {
+  if (is.null(dt) || nrow(dt) == 0) {
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "descriptive", n_rows = 0L, n_groups = 0L, status = "skipped_empty",
+      reason = "Cohort has 0 rows", output_file = output_path), fill = TRUE)
+    message("Skipping ", table_name, " table1: cohort is empty"); return(NULL)
+  }
+  if (!by %in% names(dt)) {
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "descriptive", n_rows = nrow(dt), n_groups = 0L, status = "failed",
+      reason = paste0("by variable '", by, "' not in data"), output_file = output_path), fill = TRUE)
+    message("Skipping ", table_name, " table1: by variable '", by, "' not in data"); return(NULL)
+  }
+  n_groups <- length(unique(dt[[by]][!is.na(dt[[by]])]))
+  if (n_groups < 1) {
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "descriptive", n_rows = nrow(dt), n_groups = 0L, status = "skipped_empty",
+      reason = paste0("by variable '", by, "' has no non-NA values"), output_file = output_path), fill = TRUE)
+    message("Skipping ", table_name, " table1: by variable has no non-NA values"); return(NULL)
+  }
+  result <- tryCatch({
+    tbl <- make_table1_federated(dt = dt, cat_vars = cat_vars, cont_vars = cont_vars, by = by, site_name = site_name)
+    fwrite(tbl, output_path)
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "descriptive", n_rows = nrow(dt), n_groups = n_groups, status = "success",
+      reason = NA_character_, output_file = output_path), fill = TRUE)
+    tbl
+  }, error = function(e) {
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "descriptive", n_rows = nrow(dt), n_groups = n_groups, status = "failed",
+      reason = conditionMessage(e), output_file = output_path), fill = TRUE)
+    message("Skipping ", table_name, " table1: ", conditionMessage(e)); return(NULL)
+  })
+  return(result)
+}
+
+make_table1_comparisons_safe <- function(dt, by, reference_level, cont_vars, cat_vars, site_name, output_path, table_name, cohort_name, project = NA_character_) {
+  if (is.null(dt) || nrow(dt) == 0) {
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "comparisons", n_rows = 0L, n_groups = 0L, status = "skipped_empty",
+      reason = "Cohort has 0 rows", output_file = output_path), fill = TRUE)
+    message("Skipping ", table_name, " comparisons: cohort is empty"); return(NULL)
+  }
+  if (!by %in% names(dt)) {
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "comparisons", n_rows = nrow(dt), n_groups = 0L, status = "failed",
+      reason = paste0("by variable '", by, "' not in data"), output_file = output_path), fill = TRUE)
+    message("Skipping ", table_name, " comparisons: by variable '", by, "' not in data"); return(NULL)
+  }
+  observed_groups <- unique(as.character(dt[[by]])); observed_groups <- observed_groups[!is.na(observed_groups)]
+  n_groups <- length(observed_groups)
+  if (n_groups < 2) {
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "comparisons", n_rows = nrow(dt), n_groups = n_groups, status = "skipped_empty",
+      reason = paste0("Only ", n_groups, " group(s) present; need >=2 for comparisons"), output_file = output_path), fill = TRUE)
+    message("Skipping ", table_name, " comparisons: only ", n_groups, " group(s) in '", by, "'"); return(NULL)
+  }
+  if (!reference_level %in% observed_groups) {
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "comparisons", n_rows = nrow(dt), n_groups = n_groups, status = "skipped_empty",
+      reason = paste0("Reference level '", reference_level, "' not present in data. Observed: ", paste(observed_groups, collapse = ", ")),
+      output_file = output_path), fill = TRUE)
+    message("Skipping ", table_name, " comparisons: reference level '", reference_level, "' not in data"); return(NULL)
+  }
+  result <- tryCatch({
+    tbl <- make_table1_comparisons(dt = dt, by = by, reference_level = reference_level, cont_vars = cont_vars, cat_vars = cat_vars, site_name = site_name)
+    fwrite(tbl, output_path)
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "comparisons", n_rows = nrow(dt), n_groups = n_groups, status = "success",
+      reason = NA_character_, output_file = output_path), fill = TRUE)
+    tbl
+  }, error = function(e) {
+    table1_log <<- rbind(table1_log, data.table(project = project, table_name = table_name, cohort_name = cohort_name,
+      by_var = by, table_type = "comparisons", n_rows = nrow(dt), n_groups = n_groups, status = "failed",
+      reason = conditionMessage(e), output_file = output_path), fill = TRUE)
+    message("Skipping ", table_name, " comparisons: ", conditionMessage(e)); return(NULL)
+  })
+  return(result)
+}
+
+make_table1_pair <- function(dt, by, reference_level, cat_vars, cont_vars, site_name, tables_dir,
+                             institution_prefix, cohort_name, file_stem, project = NA_character_) {
+  desc_path <- file.path(tables_dir, paste0(institution_prefix, "_table1_", file_stem, "_descriptive.csv"))
+  comp_path <- file.path(tables_dir, paste0(institution_prefix, "_table1_", file_stem, "_comparisons.csv"))
+  desc <- make_table1_safe(dt = dt, cat_vars = cat_vars, cont_vars = cont_vars, by = by, site_name = site_name,
+                           output_path = desc_path, table_name = paste0(file_stem, "_descriptive"),
+                           cohort_name = cohort_name, project = project)
+  comp <- make_table1_comparisons_safe(dt = dt, by = by, reference_level = reference_level, cont_vars = cont_vars,
+                                       cat_vars = cat_vars, site_name = site_name, output_path = comp_path,
+                                       table_name = paste0(file_stem, "_comparisons"), cohort_name = cohort_name, project = project)
+  invisible(list(descriptive = desc, comparisons = comp))
+}
+```
+
+# 4. Model-fitting helpers
+```{r model-functions}
+extract_lm_results <- function(model) {
+  coef_table <- summary(model)$coefficients
+  data.frame(term = rownames(coef_table), estimate = coef_table[, "Estimate"],
+             std.error = coef_table[, "Std. Error"], variance = coef_table[, "Std. Error"]^2,
+             p.value = coef_table[, "Pr(>|t|)"])
+}
+
+# Odds-ratio table for GLMs. Kept for internal QC; for binary outcomes intended
+# for cross-site meta-analysis, prefer the marginal risk difference below.
+extract_glm_results <- function(model) {
+  coef_table <- summary(model)$coefficients
+  odds_ratios <- exp(coef_table[, "Estimate"])
+  data.frame(Variable = rownames(coef_table), Odds_Ratio = odds_ratios,
+             Std_Error = coef_table[, "Std. Error"], Variance = coef_table[, "Std. Error"]^2,
+             P_Value = coef_table[, "Pr(>|z|)"])
+}
+
+################################################################################
+# Marginal standardization (g-computation) for binary GLM outcomes.
+# Returns marginal predicted probabilities under each exposure level and their
+# difference (risk difference) with a bootstrap CI. This is the estimand used
+# for meta-analyzing binary outcomes across sites.
+################################################################################
+extract_glm_marginal <- function(model, data, exposure = "lang_cat_6", ref_level = "english",
+                                 target_level = "spanish", n_boot = 500, seed = 42,
+                                 site_name = NA_character_, model_name = NA_character_, cohort_name = NA_character_) {
+  data_used <- as.data.table(copy(data))
+  if (!exposure %in% names(data_used)) { warning("Exposure variable '", exposure, "' not found in data. Returning NULL."); return(NULL) }
+
+  original_levels <- levels(data_used[[exposure]])
+  if (is.null(original_levels)) original_levels <- sort(unique(data_used[[exposure]]))
+
+  model_formula <- formula(model)
+  model_family  <- family(model)
+  model_weights <- model$prior.weights  # NULL for unweighted models
+
+  marginal_rd_from_model <- function(fit, dat) {
+    dat_target <- copy(dat); dat_ref <- copy(dat)
+    dat_target[[exposure]] <- factor(target_level, levels = original_levels)
+    dat_ref[[exposure]]    <- factor(ref_level,    levels = original_levels)
+    p_target <- mean(predict(fit, newdata = dat_target, type = "response"), na.rm = TRUE)
+    p_ref    <- mean(predict(fit, newdata = dat_ref,    type = "response"), na.rm = TRUE)
+    list(p_target = p_target, p_ref = p_ref, rd = p_target - p_ref)
+  }
+
+  point_est <- marginal_rd_from_model(model, data_used)
+
+  set.seed(seed)
+  n <- nrow(data_used)
+  boot_rds <- vapply(seq_len(n_boot), function(i) {
+    boot_idx <- sample(n, n, replace = TRUE)
+    boot_dat <- data_used[boot_idx]
+    boot_fit <- tryCatch({
+      if (is.null(model_weights)) {
+        do.call(glm, list(formula = model_formula, data = boot_dat, family = model_family))
+      } else {
+        do.call(glm, list(formula = model_formula, data = boot_dat, family = model_family, weights = model_weights[boot_idx]))
+      }
+    }, error = function(e) NULL)
+    if (is.null(boot_fit)) return(NA_real_)
+    tryCatch(marginal_rd_from_model(boot_fit, boot_dat)$rd, error = function(e) NA_real_)
+  }, numeric(1))
+
+  n_failed <- sum(is.na(boot_rds))
+  if (n_failed > n_boot * 0.05) {
+    warning(sprintf("extract_glm_marginal: %d of %d bootstrap iterations failed (%.1f%%).", n_failed, n_boot, 100 * n_failed / n_boot))
+  }
+  boot_rds <- boot_rds[!is.na(boot_rds)]
+  boot_se  <- sd(boot_rds)
+  boot_ci  <- quantile(boot_rds, c(0.025, 0.975), na.rm = TRUE)
+
+  data.table(
+    site = site_name, model_name = model_name, cohort_name = cohort_name, exposure = exposure,
+    reference_level = ref_level, target_level = target_level, n_obs = n,
+    n_boot_attempted = n_boot, n_boot_succeeded = length(boot_rds),
+    p_ref = point_est$p_ref, p_target = point_est$p_target, risk_difference = point_est$rd,
+    rd_se = boot_se, rd_ci_lower = unname(boot_ci[1]), rd_ci_upper = unname(boot_ci[2]), rd_variance = boot_se^2
+  )
+}
+
+model_dropped_terms_log <- data.table(
+  project = character(), model_name = character(), outcome = character(), cohort_name = character(),
+  n_obs = integer(), exposure = character(), dropped_terms = character(), dropped_reason = character(),
+  exposure_dropped = logical(), model_skipped = logical(), error_message = character()
+)
+
+n_levels_nonNA <- function(x) length(unique(x[!is.na(x)]))
+
+extract_var_names <- function(term) {
+  cleaned <- gsub("factor\\(([^)]+)\\)", "\\1", term)
+  parts <- unlist(strsplit(cleaned, "\\s*[\\*:]\\s*"))
+  trimws(parts)
+}
+
+################################################################################
+# Main wrapper: fit a model, dropping zero-variance covariates as needed, with
+# logging of skipped/dropped terms.
+################################################################################
+fit_model_safe <- function(outcome, exposure = NULL, covariates, data, model_name, cohort_name,
+                           project = NA_character_, family = NULL, weights = NULL, min_levels = 2) {
+  drop <- character(0); drop_reasons <- character(0)
+  for (term in covariates) {
+    vars <- extract_var_names(term)
+    for (v in vars) {
+      if (!v %in% names(data)) { drop <- c(drop, term); drop_reasons <- c(drop_reasons, paste0(term, ": variable not in data")); break }
+      if (n_levels_nonNA(data[[v]]) < min_levels) { drop <- c(drop, term); drop_reasons <- c(drop_reasons, paste0(term, ": <", min_levels, " unique non-NA levels")); break }
+    }
+  }
+  drop <- unique(drop)
+
+  exposure_dropped <- FALSE
+  if (!is.null(exposure)) {
+    for (v in extract_var_names(exposure)) {
+      if (!v %in% names(data) || n_levels_nonNA(data[[v]]) < min_levels) { exposure_dropped <- TRUE; break }
+    }
+  }
+  if (exposure_dropped) {
+    model_dropped_terms_log <<- rbind(model_dropped_terms_log, data.table(
+      project = project, model_name = model_name, outcome = outcome, cohort_name = cohort_name, n_obs = nrow(data),
+      exposure = if (is.null(exposure)) NA_character_ else exposure, dropped_terms = paste(drop, collapse = "; "),
+      dropped_reason = paste(drop_reasons, collapse = "; "), exposure_dropped = TRUE, model_skipped = TRUE,
+      error_message = paste0("Exposure '", exposure, "' has <", min_levels, " levels")), fill = TRUE)
+    message("Skipping ", model_name, " model: exposure '", exposure, "' has <", min_levels, " levels")
+    return(NULL)
+  }
+
+  rhs <- if (is.null(exposure)) setdiff(covariates, drop) else c(exposure, setdiff(covariates, drop))
+  if (length(rhs) == 0) { message("Skipping ", model_name, " model: no surviving terms"); return(NULL) }
+  fml <- reformulate(rhs, response = outcome)
+  if (length(drop) > 0) message(model_name, ": dropping ", length(drop), " term(s): ", paste(drop, collapse = ", "))
+
+  fit_result <- tryCatch({
+    if (is.null(family)) {
+      if (is.null(weights)) lm(fml, data = data) else lm(fml, data = data, weights = weights)
+    } else {
+      # do.call so `family` is stored concretely (needed by pscl::pR2 etc. downstream)
+      if (is.null(weights)) do.call(glm, list(formula = fml, data = data, family = family))
+      else do.call(glm, list(formula = fml, data = data, family = family, weights = weights))
+    }
+  }, error = function(e) {
+    model_dropped_terms_log <<- rbind(model_dropped_terms_log, data.table(
+      project = project, model_name = model_name, outcome = outcome, cohort_name = cohort_name, n_obs = nrow(data),
+      exposure = if (is.null(exposure)) NA_character_ else exposure, dropped_terms = paste(drop, collapse = "; "),
+      dropped_reason = paste(drop_reasons, collapse = "; "), exposure_dropped = FALSE, model_skipped = TRUE,
+      error_message = conditionMessage(e)), fill = TRUE)
+    message("Skipping ", model_name, " model: ", conditionMessage(e))
+    return(NULL)
+  })
+
+  if (!is.null(fit_result)) {
+    model_dropped_terms_log <<- rbind(model_dropped_terms_log, data.table(
+      project = project, model_name = model_name, outcome = outcome, cohort_name = cohort_name, n_obs = nrow(data),
+      exposure = if (is.null(exposure)) NA_character_ else exposure,
+      dropped_terms = if (length(drop) > 0) paste(drop, collapse = "; ") else NA_character_,
+      dropped_reason = if (length(drop_reasons) > 0) paste(drop_reasons, collapse = "; ") else NA_character_,
+      exposure_dropped = FALSE, model_skipped = FALSE, error_message = NA_character_), fill = TRUE)
+  }
+  return(fit_result)
+}
+
+################################################################################
+# Standard covariate sets, defined once so changes propagate everywhere.
+################################################################################
+standard_covariates <- c(
+  "race_category", "age_category", "sex_category", "bmi",
+  "factor(hospital_icu_id)", "elixhauser_score", "SVM_SCORE", "laps2", "factor(observation_year)"
+)
+exploratory_binary_covariates <- c(
+  "race_category", "age_category", "sex_category", "bmi", "factor(icu_imv)",
+  "elixhauser_score", "SVM_SCORE", "laps2", "factor(observation_year)"
+)
+```
+
+# 5. Language categorizations
+```{r language-categorizations}
+# 2: English v Spanish v all other non-English
+total_cohort[, lang_cat_2 := fcase(
+  language_category == "english", "english",
+  language_category == "spanish", "spanish",
+  !is.na(language_category), "other non-english",
+  default = NA_character_
+)]
+
+# 6: English v Spanish only
+total_cohort[, lang_cat_6 := fcase(
+  language_category == "english", "english",
+  language_category == "spanish", "spanish",
+  default = NA_character_
+)]
+
+```
+
+# 6. IPW model for reaching 48 hours of observation (with diagnostics)
+```{r ipw-model}
+ipw_outcome <- total_cohort[, .(reached_48h = as.integer(imv_duration_hours_final >= 48)), by = hospitalization_id]
+ipw_sensitivity_analysis <- merge(total_cohort, ipw_outcome, by = "hospitalization_id")
+
+ipw_model <- glm(
+  reached_48h ~ age_category + sex_category + race_category + ethnicity_category +
+    laps2 + factor(hospital_icu_id) + elixhauser_score + factor(observation_year),
+  data = unique(ipw_sensitivity_analysis, by = "hospitalization_id"),
+  family = binomial()
+)
+
+total_cohort[, prob_reach_48h := predict(ipw_model, newdata = total_cohort, type = "response")]
+total_cohort[, ipw := 1 / prob_reach_48h]
+
+# ---- IPW model diagnostics (discrimination, calibration, event rates) -------
+tryCatch({
+  model_data <- unique(ipw_sensitivity_analysis, by = "hospitalization_id")
+  model_data[, predicted_prob := predict(ipw_model, newdata = model_data, type = "response")]
+
+  roc_obj <- pROC::roc(model_data$reached_48h, model_data$predicted_prob, quiet = TRUE)
+  c_stat  <- as.numeric(pROC::auc(roc_obj))
+  roc_ci  <- as.numeric(pROC::ci.auc(roc_obj))
+
+  hl_test <- ResourceSelection::hoslem.test(model_data$reached_48h, model_data$predicted_prob, g = 10)
+
+  event_overall <- model_data[, .(n = .N, n_reached_48h = sum(reached_48h), pct_reached_48h = 100 * mean(reached_48h))]
+  event_by_lang <- model_data[!is.na(lang_cat_6), .(n = .N, n_reached_48h = sum(reached_48h),
+                                                    pct_reached_48h = 100 * mean(reached_48h)), by = lang_cat_6]
+
+  prob_overall <- model_data[, .(
+    group = "overall", mean_prob = mean(predicted_prob), median_prob = median(predicted_prob),
+    sd_prob = sd(predicted_prob), min_prob = min(predicted_prob), max_prob = max(predicted_prob),
+    p1_prob = quantile(predicted_prob, 0.01), p99_prob = quantile(predicted_prob, 0.99),
+    n_near_zero = sum(predicted_prob < 0.05), pct_near_zero = 100 * mean(predicted_prob < 0.05)
+  )]
+  prob_by_lang <- model_data[!is.na(lang_cat_6), .(
+    mean_prob = mean(predicted_prob), median_prob = median(predicted_prob), sd_prob = sd(predicted_prob),
+    min_prob = min(predicted_prob), max_prob = max(predicted_prob), p1_prob = quantile(predicted_prob, 0.01),
+    p99_prob = quantile(predicted_prob, 0.99), n_near_zero = sum(predicted_prob < 0.05),
+    pct_near_zero = 100 * mean(predicted_prob < 0.05)
+  ), by = lang_cat_6]
+  setnames(prob_by_lang, "lang_cat_6", "group")
+
+  prob_diagnostics <- rbind(prob_overall, prob_by_lang, fill = TRUE)
+  prob_diagnostics[, `:=`(site = institution, cohort = "full_48hr_cohort")]
+
+  ipw_model_diagnostics <- data.table(
+    site = institution, cohort = "full_48hr_cohort", n_total = event_overall$n,
+    n_reached_48h = event_overall$n_reached_48h, pct_reached_48h = event_overall$pct_reached_48h,
+    c_statistic = c_stat, c_stat_ci_lb = roc_ci[1], c_stat_ci_ub = roc_ci[3],
+    hl_chisq = hl_test$statistic, hl_df = hl_test$parameter, hl_pvalue = hl_test$p.value,
+    weight_type = "unstabilized",
+    weight_note = "Stabilized weights not used due to instability at smaller federated sites"
+  )
+  event_by_lang[, `:=`(site = institution, cohort = "full_48hr_cohort")]
+
+  fwrite(ipw_model_diagnostics, file.path(rerun_tables_dir, paste0(institution, "_ipw_model_diagnostics_full_48hr.csv")))
+  fwrite(prob_diagnostics, file.path(rerun_tables_dir, paste0(institution, "_ipw_predicted_prob_diagnostics_full_48hr.csv")))
+  fwrite(event_by_lang, file.path(rerun_tables_dir, paste0(institution, "_ipw_event_rate_by_lang_full_48hr.csv")))
+
+  message("IPW model diagnostics written for full_48hr_cohort")
+  message(sprintf("  C-statistic: %.3f (%.3f - %.3f)", c_stat, roc_ci[1], roc_ci[3]))
+  message(sprintf("  Hosmer-Lemeshow p-value: %.3f", hl_test$p.value))
+  message(sprintf("  Predicted prob near zero (<0.05): %d (%.1f%%)", prob_overall$n_near_zero, prob_overall$pct_near_zero))
+}, error = function(e) message("Skipping IPW model diagnostics: ", conditionMessage(e)))
+```
+
+# 7. SEDATION PROJECT
+
+## 7a. Reference levels for the full cohort
+```{r sedation-releveling}
+current_project <- "sedation"
+
+total_cohort$language_category        <- relevel(as.factor(total_cohort$language_category),        ref = "english")
+total_cohort$lang_cat_2               <- relevel(as.factor(total_cohort$lang_cat_2),               ref = "english")
+total_cohort$lang_cat_6               <- relevel(as.factor(total_cohort$lang_cat_6),               ref = "english")
+total_cohort$sex_category             <- relevel(as.factor(total_cohort$sex_category),             ref = "male")
+total_cohort$race_category            <- relevel(as.factor(total_cohort$race_category),            ref = "white")
+total_cohort$ethnicity_category       <- relevel(as.factor(total_cohort$ethnicity_category),       ref = "non-hispanic")
+total_cohort$ethnicity_category_final <- relevel(as.factor(total_cohort$ethnicity_category_final), ref = "non-hispanic/unknown")
+```
+
+## 7b. Exploratory language-categorization comparisons on the total cohort (Eng v Non-Eng; Eng v Spanish v Other; broad regional)
+```{r sedation-lang-cat-1-2-7}
+make_table1_pair(dt = total_cohort, by = "lang_cat_1", reference_level = "english",
+  cat_vars = cat_vars, cont_vars = cont_vars, site_name = institution, tables_dir = sedation_tables_dir,
+  institution_prefix = institution, cohort_name = "total_cohort", file_stem = "total_cohort_lang_cat_1", project = current_project)
+
+make_table1_pair(dt = total_cohort, by = "lang_cat_2", reference_level = "english",
+  cat_vars = cat_vars, cont_vars = cont_vars, site_name = institution, tables_dir = sedation_tables_dir,
+  institution_prefix = institution, cohort_name = "total_cohort", file_stem = "total_cohort_lang_cat_2", project = current_project)
+
+sensitivity_model_lang_cat_2 <- fit_model_safe(outcome = "percent_deep_sedation_48", exposure = "lang_cat_2",
+  covariates = standard_covariates, data = total_cohort, model_name = "sensitivity_model_lang_cat_2",
+  cohort_name = "total_cohort", project = current_project)
+if (!is.null(sensitivity_model_lang_cat_2))
+  fwrite(extract_lm_results(sensitivity_model_lang_cat_2), file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_lang_cat_2.csv")))
+```
+
+## 7c. Primary cohort definition (English/Spanish, restricted to ICUs with Spanish-speaking patients)
+```{r sedation-primary-cohort}
+primary_cohort_all_icus <- total_cohort[!is.na(lang_cat_6)]
+primary_cohort_all_icus$language_category        <- relevel(as.factor(primary_cohort_all_icus$language_category),        ref = "english")
+primary_cohort_all_icus$lang_cat_6               <- relevel(as.factor(primary_cohort_all_icus$lang_cat_6),               ref = "english")
+primary_cohort_all_icus$sex_category             <- relevel(as.factor(primary_cohort_all_icus$sex_category),             ref = "male")
+primary_cohort_all_icus$race_category            <- relevel(as.factor(primary_cohort_all_icus$race_category),            ref = "white")
+primary_cohort_all_icus$ethnicity_category       <- relevel(as.factor(primary_cohort_all_icus$ethnicity_category),       ref = "non-hispanic")
+primary_cohort_all_icus$ethnicity_category_final <- relevel(as.factor(primary_cohort_all_icus$ethnicity_category_final), ref = "non-hispanic/unknown")
+
+make_table1_pair(dt = primary_cohort_all_icus, by = "lang_cat_6", reference_level = "english",
+  cat_vars = cat_vars, cont_vars = cont_vars, site_name = institution, tables_dir = sedation_tables_dir,
+  institution_prefix = institution, cohort_name = "primary_cohort_all_icus", file_stem = "primary_cohort_all_icus", project = current_project)
+
+sensitivity_model_primary_all_icus <- fit_model_safe(outcome = "percent_deep_sedation_48", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort_all_icus, model_name = "sensitivity_model_primary_all_icus",
+  cohort_name = "primary_cohort_all_icus", project = current_project)
+if (!is.null(sensitivity_model_primary_all_icus))
+  fwrite(extract_lm_results(sensitivity_model_primary_all_icus), file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_primary_all_icus.csv")))
+
+# Restrict to ICUs that see Spanish-speaking patients (defines the primary cohort)
+spanish_counts <- primary_cohort_all_icus[lang_cat_6 == "spanish", .N, by = hospital_icu_id]
+all_hospitals <- unique(primary_cohort_all_icus$hospital_icu_id)
+hospitals_with_spanish <- spanish_counts$hospital_icu_id
+hospitals_to_remove <- setdiff(all_hospitals, hospitals_with_spanish)
+primary_cohort <- primary_cohort_all_icus[!hospital_icu_id %in% hospitals_to_remove]
+
+primary_cohort$language_category        <- relevel(as.factor(primary_cohort$language_category),        ref = "english")
+primary_cohort$lang_cat_2               <- relevel(as.factor(primary_cohort$lang_cat_2),               ref = "english")
+primary_cohort$lang_cat_6               <- relevel(as.factor(primary_cohort$lang_cat_6),               ref = "english")
+primary_cohort$sex_category             <- relevel(as.factor(primary_cohort$sex_category),             ref = "male")
+primary_cohort$race_category            <- relevel(as.factor(primary_cohort$race_category),            ref = "white")
+primary_cohort$ethnicity_category       <- relevel(as.factor(primary_cohort$ethnicity_category),       ref = "non-hispanic")
+primary_cohort$ethnicity_category_final <- relevel(as.factor(primary_cohort$ethnicity_category_final), ref = "non-hispanic/unknown")
+primary_cohort$continuous_nmba_48       <- relevel(as.factor(primary_cohort$continuous_nmba_48),       ref = "0")
+primary_cohort$icu_imv                  <- relevel(as.factor(primary_cohort$icu_imv),                  ref = "medical_icu")
+
+make_table1_pair(dt = primary_cohort, by = "lang_cat_6", reference_level = "english",
+  cat_vars = cat_vars, cont_vars = cont_vars, site_name = institution, tables_dir = sedation_tables_dir,
+  institution_prefix = institution, cohort_name = "primary_cohort", file_stem = "primary_cohort", project = current_project)
+
+# Race/ethnicity cell counts among Spanish speakers (small-cell reporting)
+spanish_race_counts      <- primary_cohort[lang_cat_6 == "spanish", .N, by = race_category]
+spanish_ethnicity_counts <- primary_cohort[lang_cat_6 == "spanish", .N, by = ethnicity_category]
+spanish_race_counts[,      N_censored := ifelse(N < 10, "<10", as.character(N))]
+spanish_ethnicity_counts[, N_censored := ifelse(N < 10, "<10", as.character(N))]
+spanish_race_counts[,      N := NULL]
+spanish_ethnicity_counts[, N := NULL]
+fwrite(spanish_race_counts,      file.path(cohort_characteristics, paste0(institution, "_spanish_race_cell_counts.csv")))
+fwrite(spanish_ethnicity_counts, file.path(cohort_characteristics, paste0(institution, "_spanish_ethnicity_cell_counts.csv")))
+```
+
+## 7g. Primary analysis: unadjusted & adjusted
+```{r sedation-primary-models}
+primary_model_unadjusted <- fit_model_safe(outcome = "percent_deep_sedation_48", exposure = "lang_cat_6",
+  covariates = character(0), data = primary_cohort, model_name = "primary_model_unadjusted",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(primary_model_unadjusted))
+  fwrite(extract_lm_results(primary_model_unadjusted), file.path(sedation_final_data, paste0(institution, "_primary_model_unadjusted.csv")))
+
+primary_model_adjusted <- fit_model_safe(outcome = "percent_deep_sedation_48", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "primary_model_adjusted",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(primary_model_adjusted))
+  fwrite(extract_lm_results(primary_model_adjusted), file.path(sedation_final_data, paste0(institution, "_primary_model_adjusted.csv")))
+```
+
+## 7h. Secondary analyses
+```{r sedation-secondary-analyses}
+# Continuous/count outcomes: standard OLS extraction only.
+secondary_model_vfd <- fit_model_safe(outcome = "vent_free_days_28", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "secondary_model_vfd",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(secondary_model_vfd))
+  fwrite(extract_lm_results(secondary_model_vfd), file.path(sedation_secondary, paste0(institution, "_secondary_analysis_vfd.csv")))
+
+secondary_model_imv_time <- fit_model_safe(outcome = "imv_duration_hours_final", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "secondary_model_imv_time",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(secondary_model_imv_time))
+  fwrite(extract_lm_results(secondary_model_imv_time), file.path(sedation_secondary, paste0(institution, "_secondary_analysis_imv_time.csv")))
+
+secondary_model_6mhfd <- fit_model_safe(outcome = "hospital_free_days_6mo", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "secondary_model_6mhfd",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(secondary_model_6mhfd))
+  fwrite(extract_lm_results(secondary_model_6mhfd), file.path(sedation_secondary, paste0(institution, "_secondary_analysis_6mhfd.csv")))
+
+# Binary outcomes: odds ratios + marginal (g-computation) risk difference,
+# the latter being the estimand intended for cross-site meta-analysis.
+secondary_model_trach <- fit_model_safe(outcome = "trached", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "secondary_model_trach",
+  cohort_name = "primary_cohort", family = binomial(link = "logit"), project = current_project)
+if (!is.null(secondary_model_trach)) {
+  fwrite(extract_glm_results(secondary_model_trach), file.path(sedation_secondary, paste0(institution, "_secondary_analysis_trach.csv")))
+  fwrite(extract_glm_marginal(secondary_model_trach, primary_cohort, "lang_cat_6", "english", "spanish",
+                              site_name = institution, model_name = "secondary_model_trach", cohort_name = "primary_cohort"),
+         file.path(sedation_secondary, paste0(institution, "_secondary_analysis_trach_marginal.csv")))
+}
+
+secondary_model_reintubation <- fit_model_safe(outcome = "reintubation_final", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "secondary_model_reintubation",
+  cohort_name = "primary_cohort", family = binomial(link = "logit"), project = current_project)
+if (!is.null(secondary_model_reintubation)) {
+  fwrite(extract_glm_results(secondary_model_reintubation), file.path(sedation_secondary, paste0(institution, "_secondary_analysis_reintubation.csv")))
+  fwrite(extract_glm_marginal(secondary_model_reintubation, primary_cohort, "lang_cat_6", "english", "spanish",
+                              site_name = institution, model_name = "secondary_model_reintubation", cohort_name = "primary_cohort"),
+         file.path(sedation_secondary, paste0(institution, "_secondary_analysis_reintubation_marginal.csv")))
+}
+
+secondary_model_inhospital_mortality <- fit_model_safe(outcome = "death_during_admission", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "secondary_model_inhospital_mortality",
+  cohort_name = "primary_cohort", family = binomial(link = "logit"), project = current_project)
+if (!is.null(secondary_model_inhospital_mortality)) {
+  fwrite(extract_glm_results(secondary_model_inhospital_mortality), file.path(sedation_secondary, paste0(institution, "_secondary_analysis_in_hospital_mortality.csv")))
+  fwrite(extract_glm_marginal(secondary_model_inhospital_mortality, primary_cohort, "lang_cat_6", "english", "spanish",
+                              site_name = institution, model_name = "secondary_model_inhospital_mortality", cohort_name = "primary_cohort"),
+         file.path(sedation_secondary, paste0(institution, "_secondary_analysis_in_hospital_mortality_marginal.csv")))
+}
+```
+
+## 7i. Sensitivity analyses
+```{r sedation-sensitivity-analyses}
+sensitivity_model_alt_outcome_definition_1 <- fit_model_safe(outcome = "deep_sedation_weighted", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "sensitivity_model_weighted_deep_sedation",
+  cohort_name = "primary_cohort", family = binomial(link = "logit"), project = current_project)
+if (!is.null(sensitivity_model_alt_outcome_definition_1)) {
+  fwrite(extract_glm_results(sensitivity_model_alt_outcome_definition_1), file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_weighted_deep_sedation.csv")))
+  fwrite(extract_glm_marginal(sensitivity_model_alt_outcome_definition_1, primary_cohort, "lang_cat_6", "english", "spanish",
+                              site_name = institution, model_name = "sensitivity_model_weighted_deep_sedation", cohort_name = "primary_cohort"),
+         file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_weighted_deep_sedation_marginal.csv")))
+}
+
+sensitivity_model_alt_outcome_definition_2 <- fit_model_safe(outcome = "deep_sedation_count_total_48", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "sensitivity_model_total_hours_deep_sedation",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(sensitivity_model_alt_outcome_definition_2))
+  fwrite(extract_lm_results(sensitivity_model_alt_outcome_definition_2), file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_total_hours_deep_sedation.csv")))
+
+sensitivity_model_alt_rass_imp <- fit_model_safe(outcome = "percent_deep_sedation_48_sensitivity", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "sensitivity_model_rass_imputation",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(sensitivity_model_alt_rass_imp))
+  fwrite(extract_lm_results(sensitivity_model_alt_rass_imp), file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_rass_imputation.csv")))
+
+sensitivity_model_72h_obs <- fit_model_safe(outcome = "percent_deep_sedation_72", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "sensitivity_model_72hr_obs",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(sensitivity_model_72h_obs))
+  fwrite(extract_lm_results(sensitivity_model_72h_obs), file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_72hr_obs.csv")))
+
+sensitivity_model_ethnicity_inclusion <- fit_model_safe(outcome = "percent_deep_sedation_48", exposure = "lang_cat_6",
+  covariates = c(standard_covariates, "ethnicity_category"), data = primary_cohort, model_name = "sensitivity_model_ethnicity_inclusion",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(sensitivity_model_ethnicity_inclusion))
+  fwrite(extract_lm_results(sensitivity_model_ethnicity_inclusion), file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_ethnicity_inclusion.csv")))
+```
+
+## 7j. Exploratory analyses — medications
+```{r sedation-exploratory-medications}
+exploratory_model_benzo_odds <- fit_model_safe(outcome = "cont_benzos_receipt", exposure = "lang_cat_6",
+  covariates = exploratory_binary_covariates, data = primary_cohort, model_name = "exploratory_model_benzo_odds",
+  cohort_name = "primary_cohort", family = binomial(link = "logit"), project = current_project)
+if (!is.null(exploratory_model_benzo_odds)) {
+  fwrite(extract_glm_results(exploratory_model_benzo_odds), file.path(sedation_exploratory, paste0(institution, "_exploratory_analysis_benzo_odds.csv")))
+  fwrite(extract_glm_marginal(exploratory_model_benzo_odds, primary_cohort, "lang_cat_6", "english", "spanish",
+                              site_name = institution, model_name = "exploratory_model_benzo_odds", cohort_name = "primary_cohort"),
+         file.path(sedation_exploratory, paste0(institution, "_exploratory_analysis_benzo_odds_marginal.csv")))
+}
+
+exploratory_model_total_benzos_received <- fit_model_safe(outcome = "lorazepam_equiv_total_48", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "exploratory_model_total_benzos_received",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(exploratory_model_total_benzos_received))
+  fwrite(extract_lm_results(exploratory_model_total_benzos_received), file.path(sedation_exploratory, paste0(institution, "_exploratory_analysis_total_benzos_48.csv")))
+
+exploratory_model_propofol <- fit_model_safe(outcome = "propofol_avg_mcgkgmin_48", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "exploratory_model_propofol",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(exploratory_model_propofol))
+  fwrite(extract_lm_results(exploratory_model_propofol), file.path(sedation_exploratory, paste0(institution, "_exploratory_analysis_propofol.csv")))
+
+exploratory_model_mme <- fit_model_safe(outcome = "total_mme", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = primary_cohort, model_name = "exploratory_model_mme",
+  cohort_name = "primary_cohort", project = current_project)
+if (!is.null(exploratory_model_mme))
+  fwrite(extract_lm_results(exploratory_model_mme), file.path(sedation_exploratory, paste0(institution, "_exploratory_analysis_mme_total.csv")))
+```
+
+## 7k. Subgroup and sensitivity analyses requiring cohort filtering
+```{r sedation-subgroups}
+relevel_subgroup <- function(dt) {
+  if (is.null(dt) || nrow(dt) == 0) return(dt)
+  dt$lang_cat_6              <- relevel(as.factor(dt$lang_cat_6),              ref = "english")
+  dt$sex_category            <- relevel(as.factor(dt$sex_category),            ref = "male")
+  dt$race_category           <- relevel(as.factor(dt$race_category),           ref = "white")
+  dt$ethnicity_category      <- relevel(as.factor(dt$ethnicity_category),      ref = "non-hispanic")
+  dt$ethnicity_category_final <- relevel(as.factor(dt$ethnicity_category_final), ref = "non-hispanic/unknown")
+  dt
+}
+
+run_subgroup <- function(dt, cohort_name) {
+  make_table1_pair(dt = dt, by = "lang_cat_6", reference_level = "english", cat_vars = cat_vars, cont_vars = cont_vars,
+    site_name = institution, tables_dir = sedation_tables_dir, institution_prefix = institution,
+    cohort_name = cohort_name, file_stem = cohort_name, project = current_project)
+  model <- fit_model_safe(outcome = "percent_deep_sedation_48", exposure = "lang_cat_6", covariates = standard_covariates,
+    data = dt, model_name = paste0("subgroup_model_", cohort_name), cohort_name = cohort_name, project = current_project)
+  if (!is.null(model))
+    fwrite(extract_lm_results(model), file.path(sedation_subgroup, paste0(institution, "_subgroup_analysis_", sub("_cohort$", "", cohort_name), ".csv")))
+  invisible(model)
+}
+
+hispanic_cohort       <- relevel_subgroup(primary_cohort[ethnicity_category == "hispanic"]);      run_subgroup(hispanic_cohort, "hispanic_cohort")
+micu_cohort           <- relevel_subgroup(primary_cohort[icu_imv == "medical_icu"]);              run_subgroup(micu_cohort, "micu_cohort")
+arf_cohort            <- relevel_subgroup(primary_cohort[arf_flag == TRUE]);                      run_subgroup(arf_cohort, "arf_cohort")
+
+pre_pandemic_cohort <- relevel_subgroup(primary_cohort[admission_dttm < as.POSIXct("2020-03-01 00:00:00")])
+run_subgroup(pre_pandemic_cohort, "pre_pandemic_cohort")
+
+pandemic_cohort <- relevel_subgroup(primary_cohort[admission_dttm >= as.POSIXct("2020-03-01 00:00:00") &
+                                                    admission_dttm <= as.POSIXct("2021-12-31 23:59:59")])
+run_subgroup(pandemic_cohort, "pandemic_cohort")
+
+endemic_cohort <- relevel_subgroup(primary_cohort[admission_dttm > as.POSIXct("2021-12-31 23:59:59")])
+run_subgroup(endemic_cohort, "endemic_cohort")
+
+rass_2hrs_cohort <- relevel_subgroup(primary_cohort[time_to_first_rass <= 2]); run_subgroup(rass_2hrs_cohort, "rass_2hrs_cohort")
+
+no_neuro_cohort <- relevel_subgroup(
+  primary_cohort[!icu_imv %in% c("neuro_icu", "neurosurgical_icu", "mixed_neuro_icu") & hospital_icu_id != "UMMC_general_icu"]
+)
+run_subgroup(no_neuro_cohort, "no_neuro_cohort")
+
+no_cont_nmba_cohort <- relevel_subgroup(primary_cohort[continuous_nmba_48 == 0]); run_subgroup(no_cont_nmba_cohort, "no_cont_nmba_cohort")
+only_cont_nmba_cohort <- relevel_subgroup(primary_cohort[continuous_nmba_48 == 1]); run_subgroup(only_cont_nmba_cohort, "only_cont_nmba_cohort")
+
+# Ethnicity reclassification: infer Hispanic ethnicity from Spanish language when ethnicity is unknown/non-hispanic
+ethnicity_reclass_cohort <- copy(primary_cohort)
+ethnicity_reclass_cohort[ethnicity_category == "unknown"      & language_category == "spanish", ethnicity_category := "hispanic"]
+ethnicity_reclass_cohort[ethnicity_category == "unknown"      & language_category == "english", ethnicity_category := "non-hispanic"]
+ethnicity_reclass_cohort[ethnicity_category == "non-hispanic" & language_category == "spanish", ethnicity_category := "hispanic"]
+ethnicity_reclass_cohort <- relevel_subgroup(ethnicity_reclass_cohort)
+ethnicity_reclass_cohort$ethnicity_category <- relevel(as.factor(ethnicity_reclass_cohort$ethnicity_category), ref = "non-hispanic")
+
+make_table1_pair(dt = ethnicity_reclass_cohort, by = "lang_cat_6", reference_level = "english", cat_vars = cat_vars, cont_vars = cont_vars,
+  site_name = institution, tables_dir = sedation_tables_dir, institution_prefix = institution,
+  cohort_name = "ethnicity_reclass_cohort", file_stem = "ethnicity_reclass_cohort", project = current_project)
+sensitivity_model_ethnicity_reclass_cohort <- fit_model_safe(outcome = "percent_deep_sedation_48", exposure = "lang_cat_6",
+  covariates = c(standard_covariates, "ethnicity_category"), data = ethnicity_reclass_cohort,
+  model_name = "sensitivity_model_ethnicity_reclass_cohort", cohort_name = "ethnicity_reclass_cohort", project = current_project)
+if (!is.null(sensitivity_model_ethnicity_reclass_cohort))
+  fwrite(extract_lm_results(sensitivity_model_ethnicity_reclass_cohort), file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_ethnicity_reclass.csv")))
+
+no_unknown_ethnicity_cohort <- relevel_subgroup(primary_cohort[ethnicity_category != "unknown"])
+no_unknown_ethnicity_cohort$ethnicity_category <- relevel(as.factor(no_unknown_ethnicity_cohort$ethnicity_category), ref = "non-hispanic")
+make_table1_pair(dt = no_unknown_ethnicity_cohort, by = "lang_cat_6", reference_level = "english", cat_vars = cat_vars, cont_vars = cont_vars,
+  site_name = institution, tables_dir = sedation_tables_dir, institution_prefix = institution,
+  cohort_name = "no_unknown_ethnicity_cohort", file_stem = "no_unknown_ethnicity_cohort", project = current_project)
+sensitivity_model_no_unknown_ethnicity_cohort <- fit_model_safe(outcome = "percent_deep_sedation_48", exposure = "lang_cat_6",
+  covariates = c(standard_covariates, "ethnicity_category"), data = no_unknown_ethnicity_cohort,
+  model_name = "sensitivity_model_no_unknown_ethnicity_cohort", cohort_name = "no_unknown_ethnicity_cohort", project = current_project)
+if (!is.null(sensitivity_model_no_unknown_ethnicity_cohort))
+  fwrite(extract_lm_results(sensitivity_model_no_unknown_ethnicity_cohort), file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_no_unknown_ethnicity.csv")))
+```
+
+## 7l. Full-48-hour IPW-weighted sensitivity analysis, with weight/balance diagnostics
+```{r sedation-full-48hr-ipw}
+# Narrower cat_vars/cont_vars used for this table1 and the balance diagnostics below.
+cat_vars  <- c("sex_category", "race_category", "ethnicity_category", "age_category")
+cont_vars <- c("laps2", "elixhauser_score")
+
+full_48hr_cohort <- primary_cohort[hours_mechanically_ventilated_72 >= 48]
+full_48hr_cohort <- full_48hr_cohort[is.finite(ipw) & !is.na(ipw)]
+n_pretrim <- nrow(full_48hr_cohort)
+
+ipw_q <- quantile(full_48hr_cohort$ipw, c(0.01, 0.99), na.rm = TRUE)
+full_48hr_cohort[, ipw := pmin(pmax(ipw, ipw_q[1]), ipw_q[2])]
+full_48hr_cohort <- relevel_subgroup(full_48hr_cohort)
+
+make_table1_pair(dt = full_48hr_cohort, by = "lang_cat_6", reference_level = "english", cat_vars = cat_vars, cont_vars = cont_vars,
+  site_name = institution, tables_dir = sedation_tables_dir, institution_prefix = institution,
+  cohort_name = "full_48hr_cohort", file_stem = "full_48hr_cohort", project = current_project)
+
+sensitivity_model_full_48 <- fit_model_safe(outcome = "percent_deep_sedation_48", exposure = "lang_cat_6",
+  covariates = standard_covariates, data = full_48hr_cohort, weights = full_48hr_cohort$ipw,
+  model_name = "sensitivity_model_full_48", cohort_name = "full_48hr_cohort", project = current_project)
+
+if (!is.null(sensitivity_model_full_48)) {
+  tryCatch({
+    robust_se <- tryCatch(vcovHC(sensitivity_model_full_48, type = "HC3"), error = function(e) NULL)
+    if (is.null(robust_se) || anyNA(robust_se)) {
+      warning("HC3 robust SE failed at this site; falling back to HC0.")
+      robust_se <- vcovHC(sensitivity_model_full_48, type = "HC0")
+    }
+    sandwich_fit <- coeftest(sensitivity_model_full_48, vcov = robust_se)
+    fwrite(data.frame(term = rownames(sandwich_fit), estimate = sandwich_fit[, "Estimate"],
+                      std.error = sandwich_fit[, "Std. Error"], variance = sandwich_fit[, "Std. Error"]^2,
+                      p.value = sandwich_fit[, "Pr(>|t|)"]),
+           file.path(sedation_sensitivity, paste0(institution, "_sensitivity_analysis_full_48hr.csv")))
+  }, error = function(e) message("Skipping sensitivity_model_full_48 sandwich SE step: ", conditionMessage(e)))
+}
+
+# ---- IPW weight + covariate-balance diagnostics ------------------------------
+if (nrow(full_48hr_cohort) > 0 && !is.null(full_48hr_cohort$ipw)) {
+  tryCatch({
+    n_winsorized   <- full_48hr_cohort[ipw == ipw_q[1] | ipw == ipw_q[2], .N]
+    pct_winsorized <- 100 * n_winsorized / n_pretrim
+
+    ipw_overall <- full_48hr_cohort[, .(
+      site = institution, cohort = "full_48hr_cohort", n_total = n_pretrim,
+      n_winsorized = n_winsorized, pct_winsorized = pct_winsorized,
+      trim_lower = ipw_q[1], trim_upper = ipw_q[2],
+      mean_ipw = mean(ipw, na.rm = TRUE), median_ipw = median(ipw, na.rm = TRUE), sd_ipw = sd(ipw, na.rm = TRUE),
+      min_ipw = min(ipw, na.rm = TRUE), max_ipw = max(ipw, na.rm = TRUE),
+      p25_ipw = quantile(ipw, 0.25, na.rm = TRUE), p75_ipw = quantile(ipw, 0.75, na.rm = TRUE), p99_ipw = quantile(ipw, 0.99, na.rm = TRUE),
+      ess = (sum(ipw))^2 / sum(ipw^2), ess_pct = 100 * ((sum(ipw))^2 / sum(ipw^2)) / .N
+    )]
+
+    ipw_by_group <- full_48hr_cohort[!is.na(lang_cat_6), .(
+      site = institution, cohort = "full_48hr_cohort", n = .N,
+      mean_ipw = mean(ipw, na.rm = TRUE), median_ipw = median(ipw, na.rm = TRUE), sd_ipw = sd(ipw, na.rm = TRUE),
+      min_ipw = min(ipw, na.rm = TRUE), max_ipw = max(ipw, na.rm = TRUE),
+      p25_ipw = quantile(ipw, 0.25, na.rm = TRUE), p75_ipw = quantile(ipw, 0.75, na.rm = TRUE), p99_ipw = quantile(ipw, 0.99, na.rm = TRUE),
+      ess = (sum(ipw))^2 / sum(ipw^2), ess_pct = 100 * ((sum(ipw))^2 / sum(ipw^2)) / .N
+    ), by = lang_cat_6]
+
+    calc_smd_continuous <- function(x, group, w = NULL, g1 = "english", g2 = "spanish") {
+      x1 <- x[group == g1]; x2 <- x[group == g2]
+      w1 <- if (!is.null(w)) w[group == g1] else rep(1, length(x1))
+      w2 <- if (!is.null(w)) w[group == g2] else rep(1, length(x2))
+      x1 <- x1[!is.na(x1)]; x2 <- x2[!is.na(x2)]
+      w1 <- w1[!is.na(x1)];  w2 <- w2[!is.na(x2)]
+      if (length(x1) < 2 || length(x2) < 2) return(NA_real_)
+      m1 <- weighted.mean(x1, w1); m2 <- weighted.mean(x2, w2)
+      v1 <- sum(w1 * (x1 - m1)^2) / sum(w1); v2 <- sum(w2 * (x2 - m2)^2) / sum(w2)
+      sd_pool <- sqrt((v1 + v2) / 2)
+      if (sd_pool == 0) return(NA_real_)
+      (m2 - m1) / sd_pool
+    }
+
+    calc_smd_categorical <- function(x, group, w = NULL, g1 = "english", g2 = "spanish") {
+      dsub <- data.table(x = as.character(x), group = as.character(group), w = if (!is.null(w)) w else rep(1, length(x)))
+      dsub <- dsub[!is.na(group) & group %in% c(g1, g2)]
+      dsub[is.na(x), x := "missing"]
+      levs <- sort(unique(dsub$x))
+      if (length(levs) < 2) return(NA_real_)
+      ref_lev <- levs[1]; keep_levs <- levs[levs != ref_lev]
+      make_wt_props <- function(grp) {
+        sub <- dsub[group == grp]
+        if (nrow(sub) == 0) return(rep(NA_real_, length(keep_levs)))
+        sapply(keep_levs, function(lv) weighted.mean(sub$x == lv, sub$w))
+      }
+      make_wt_cov <- function(grp) {
+        sub <- dsub[group == grp]
+        if (nrow(sub) < 2) return(matrix(NA_real_, length(keep_levs), length(keep_levs)))
+        M <- sapply(keep_levs, function(lv) as.numeric(sub$x == lv))
+        if (is.null(dim(M))) M <- matrix(M, ncol = 1)
+        wts <- sub$w / sum(sub$w)
+        sweep_M <- sweep(M, 2, colMeans(sweep(M, 1, wts, "*") * nrow(M)))
+        t(sweep_M * wts) %*% sweep_M * nrow(M)
+      }
+      p1 <- make_wt_props(g1); p2 <- make_wt_props(g2)
+      if (any(is.na(p1)) || any(is.na(p2))) return(NA_real_)
+      d <- p2 - p1
+      S1 <- make_wt_cov(g1); S2 <- make_wt_cov(g2)
+      S_pooled <- (S1 + S2) / 2
+      S_inv <- tryCatch(solve(S_pooled), error = function(e) tryCatch(MASS::ginv(S_pooled), error = function(e2) NULL))
+      if (is.null(S_inv)) return(NA_real_)
+      as.numeric(sqrt(t(d) %*% S_inv %*% d))
+    }
+
+    balance_cont <- lapply(intersect(cont_vars, names(full_48hr_cohort)), function(v) {
+      sub <- full_48hr_cohort[!is.na(lang_cat_6) & !is.na(get(v))]
+      if (nrow(sub) == 0) return(NULL)
+      smd_uw <- calc_smd_continuous(sub[[v]], sub$lang_cat_6, w = NULL)
+      smd_w  <- calc_smd_continuous(sub[[v]], sub$lang_cat_6, w = sub$ipw)
+      data.table(site = institution, cohort = "full_48hr_cohort", variable = v, variable_type = "continuous",
+                smd_unweighted = smd_uw, smd_weighted = smd_w, smd_change = smd_w - smd_uw, balance_improved = abs(smd_w) < abs(smd_uw))
+    })
+    balance_cat <- lapply(intersect(cat_vars, names(full_48hr_cohort)), function(v) {
+      sub <- full_48hr_cohort[!is.na(lang_cat_6) & !is.na(get(v))]
+      if (nrow(sub) == 0) return(NULL)
+      smd_uw <- calc_smd_categorical(sub[[v]], sub$lang_cat_6, w = NULL)
+      smd_w  <- calc_smd_categorical(sub[[v]], sub$lang_cat_6, w = sub$ipw)
+      data.table(site = institution, cohort = "full_48hr_cohort", variable = v, variable_type = "categorical",
+                smd_unweighted = smd_uw, smd_weighted = smd_w, smd_change = smd_w - smd_uw, balance_improved = abs(smd_w) < abs(smd_uw))
+    })
+    balance_dt <- rbindlist(c(balance_cont, balance_cat), fill = TRUE, use.names = TRUE)
+
+    n_improved     <- sum(balance_dt$balance_improved, na.rm = TRUE)
+    n_vars         <- sum(!is.na(balance_dt$balance_improved))
+    n_below_thresh <- sum(abs(balance_dt$smd_weighted) < 0.1, na.rm = TRUE)
+
+    balance_summary <- data.table(
+      site = institution, cohort = "full_48hr_cohort", n_vars_assessed = n_vars, n_vars_balance_improved = n_improved,
+      n_vars_smd_below_0.1 = n_below_thresh, pct_vars_below_0.1 = 100 * n_below_thresh / n_vars,
+      max_smd_unweighted = max(abs(balance_dt$smd_unweighted), na.rm = TRUE), max_smd_weighted = max(abs(balance_dt$smd_weighted), na.rm = TRUE)
+    )
+
+    tryCatch({
+      plot_data <- full_48hr_cohort[!is.na(lang_cat_6), .(ipw, lang_cat_6)]
+      p <- ggplot2::ggplot(plot_data, ggplot2::aes(x = ipw, fill = lang_cat_6)) +
+        ggplot2::geom_density(alpha = 0.5) +
+        ggplot2::geom_vline(xintercept = ipw_q, linetype = "dashed", color = "grey40") +
+        ggplot2::scale_fill_manual(values = c("english" = "#4477AA", "spanish" = "#EE6677")) +
+        ggplot2::labs(title = paste0(institution, ": IPW Weight Distribution (Full 48hr Cohort)"),
+                     x = "Inverse Probability Weight", y = "Density", fill = "Language Group",
+                     caption = sprintf("Dashed lines: winsorization bounds [%.3f, %.3f]. N winsorized: %d (%.1f%%)",
+                                       ipw_q[1], ipw_q[2], n_winsorized, pct_winsorized)) +
+        ggplot2::theme_minimal()
+      ggplot2::ggsave(file.path(sedation_sensitivity, paste0(institution, "_ipw_weight_density_full_48hr.png")), plot = p, width = 8, height = 5, dpi = 300)
+    }, error = function(e) message("  Skipping weight density plot: ", conditionMessage(e)))
+
+    tryCatch({
+      model_data_plot <- unique(ipw_sensitivity_analysis, by = "hospitalization_id")
+      model_data_plot[, predicted_prob := predict(ipw_model, newdata = model_data_plot, type = "response")]
+      plot_data_prob <- model_data_plot[!is.na(lang_cat_6), .(predicted_prob, lang_cat_6, reached_48h)]
+      p2 <- ggplot2::ggplot(plot_data_prob, ggplot2::aes(x = predicted_prob, fill = lang_cat_6)) +
+        ggplot2::geom_density(alpha = 0.5) +
+        ggplot2::geom_vline(xintercept = 0.05, linetype = "dotted", color = "red") +
+        ggplot2::scale_fill_manual(values = c("english" = "#4477AA", "spanish" = "#EE6677")) +
+        ggplot2::labs(title = paste0(institution, ": Predicted P(IMV >= 48h) by Language Group"),
+                     x = "Predicted Probability", y = "Density", fill = "Language Group",
+                     caption = "Red dotted line: positivity threshold (p < 0.05)") +
+        ggplot2::theme_minimal()
+      ggplot2::ggsave(file.path(sedation_sensitivity, paste0(institution, "_ipw_predicted_prob_overlap_full_48hr.png")), plot = p2, width = 8, height = 5, dpi = 300)
+    }, error = function(e) message("  Skipping predicted probability overlap plot: ", conditionMessage(e)))
+
+    fwrite(ipw_overall,     file.path(rerun_tables_dir, paste0(institution, "_ipw_diagnostics_full_48hr_overall.csv")))
+    fwrite(ipw_by_group,    file.path(rerun_tables_dir, paste0(institution, "_ipw_diagnostics_full_48hr_by_group.csv")))
+    fwrite(balance_dt,      file.path(rerun_tables_dir, paste0(institution, "_ipw_balance_diagnostics_full_48hr.csv")))
+    fwrite(balance_summary, file.path(rerun_tables_dir, paste0(institution, "_ipw_balance_summary_full_48hr.csv")))
+
+    message(sprintf("IPW weight diagnostics written. Winsorized: %d (%.1f%%). Balance: %d/%d improved; %d/%d below SMD 0.1.",
+                    n_winsorized, pct_winsorized, n_improved, n_vars, n_below_thresh, n_vars))
+  }, error = function(e) message("Skipping IPW weight diagnostics for full_48hr_cohort: ", conditionMessage(e)))
+}
+```
+
+## 7m. ICU type and hospital type tabulations by language group
+```{r sedation-icu-hospital-tabulations}
+lang_icu_counts <- primary_cohort[, .(count = .N), by = .(lang_cat_6, icu_imv)][order(lang_cat_6, icu_imv)]
+fwrite(lang_icu_counts, file.path(rerun_tables_dir, paste0(institution, "_icu_counts_table_1.csv")))
+
+lang_hospital_type_counts <- primary_cohort[, .(count = .N), by = .(lang_cat_6, hospital_type)][order(lang_cat_6, hospital_type)]
+fwrite(lang_hospital_type_counts, file.path(rerun_tables_dir, paste0(institution, "_hospital_type_counts_table_1.csv")))
+```
+
+## 7n. Cohort cleaning / attrition summary
+```{r sedation-cleaning-summary}
+n_start          <- nrow(total_cohort)
+n_after_step1    <- nrow(primary_cohort_all_icus)
+n_removed_step1  <- n_start - n_after_step1
+n_after_step2    <- nrow(primary_cohort)
+n_removed_step2  <- n_after_step1 - n_after_step2
+
+filter_tab_sedation_project <- data.table(
+  step = c("Total IMV Patients", "Removed for language other than English or Spanish",
+          "Removed for admission to ICU without Spanish speakers", "Final"),
+  n_remaining = c(n_start, n_after_step1, n_after_step2, n_after_step2),
+  n_removed_this_step = c(0, n_removed_step1, n_removed_step2, 0)
+)
+filter_tab_sedation_project
+fwrite(filter_tab_sedation_project, file.path(cohort_characteristics, paste0(institution, "_01_analysis_cleaning_summary.csv")))
+```
