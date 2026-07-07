@@ -1,0 +1,566 @@
+---
+title: "Sedation Project - Federated Model Aggregation and Forest Plots"
+author: "Alex Ortiz"
+output: html_document
+---
+
+# Setup
+
+This script aggregates per-site model outputs produced by `01_analysis.Rmd`
+across the federated consortium and produces meta-analytic pooled estimates
+plus forest plots.
+
+## Expected input directory layout
+
+Each site ships their entire `output/FINAL_DATA_UPLOAD_ME/sedation_project/final_data/`
+tree, preserving the subfolder structure that `01_analysis.Rmd` writes. The
+zipped trees are unpacked into a per-site folder under a single root:
+
+```
+
+The aggregator searches the federated input root **recursively** for files
+matching each model's filename pattern, so the site identity comes from the
+filename prefix (`^[^_]+`), not the directory. This means the subfolder
+breakdown is purely organizational — sites can ship a flatter or deeper
+structure as long as the filename prefix convention holds.
+
+```{r setup}
+library(data.table)
+library(tidyverse)
+library(metafor)
+library(ggtext)
+library(scales)
+library(stringr)
+library(rprojroot)
+library(yaml)
+library(conflicted)
+
+# Resolve namespace conflicts up front.
+# MASS (pulled in as a dependency of many modelling packages) masks dplyr::select,
+# dplyr::filter, and others. conflicted turns those silent losses into declared
+# preferences so every pipe chain in this script always resolves to dplyr.
+conflicts_prefer(dplyr::select,     .quiet = TRUE)
+conflicts_prefer(dplyr::filter,     .quiet = TRUE)
+conflicts_prefer(dplyr::mutate,     .quiet = TRUE)
+conflicts_prefer(dplyr::rename,     .quiet = TRUE)
+conflicts_prefer(dplyr::summarise,  .quiet = TRUE)
+conflicts_prefer(data.table::fwrite, .quiet = TRUE)
+
+# ---- Project root and config (mirrors 01_analysis.Rmd) -----------------------
+project_root <- file.path(
+  find_root(rprojroot::has_dir("deep_sedation_language_final")),
+  "deep_sedation_language_final"
+)
+config_dir   <- file.path(project_root, "config")
+config_file  <- c(
+  file.path(config_dir, "deep_sedation_language_config.yaml"),
+  file.path(config_dir, "deep_sedation_language_config.yml")
+)
+config_file <- config_file[file.exists(config_file)]
+config <- if (length(config_file) > 0) yaml::read_yaml(config_file[1]) else list()
+
+# ---- Federated input directory (where all 10 sites' files live) --------------
+# Preferred: set `federated_input_dir:` in the YAML config so paths stay in
+# lockstep with the rest of the pipeline. Falls back to a sensible default.
+federated_input_dir <- if (!is.null(config$federated_input_dir)) {
+  config$federated_input_dir
+} else {
+  # Default: federated_inputs lives at the project root, not under output/
+  file.path(project_root, "federated_inputs", "sedation_project")
+}
+
+if (!dir.exists(federated_input_dir)) {
+  stop(
+    "Federated input directory does not exist:\n  ", federated_input_dir,
+    "\nSet `federated_input_dir:` in your YAML config or create the folder ",
+    "and unpack site outputs into per-site subfolders."
+  )
+}
+
+# ---- Output directories ------------------------------------------------------
+aggregate_dir <- if (!is.null(config$pooled_output_dir)) {
+  file.path(config$pooled_output_dir, "sedation_project")
+} else {
+  file.path(project_root, "pooled_outputs", "sedation_project")
+}
+figures_dir <- file.path(aggregate_dir, "figures")
+
+dir.create(aggregate_dir, recursive = TRUE, showWarnings = FALSE)
+dir.create(figures_dir,   recursive = TRUE, showWarnings = FALSE)
+
+# Sanity check: how many sites are there?
+site_dirs <- list.dirs(federated_input_dir, recursive = FALSE)
+message(sprintf("Found %d site folders under: %s",
+                length(site_dirs), federated_input_dir))
+if (length(site_dirs) > 0) {
+  message("  Sites: ", paste(basename(site_dirs), collapse = ", "))
+}
+```
+
+# Core Helper Functions
+
+```{r helpers}
+################################################################################
+# Detect lm vs glm CSV format
+# extract_lm_results():  term, estimate, std.error, variance, p.value
+# extract_glm_results(): Variable, Odds_Ratio, Std_Error, Variance, P_Value
+################################################################################
+detect_model_type <- function(dt) {
+  cols <- tolower(names(dt))
+  if ("odds_ratio" %in% cols)                   return("glm")
+  if ("term" %in% cols && "estimate" %in% cols) return("lm")
+  NA_character_
+}
+
+################################################################################
+# Standardize column names to a common schema:
+#   institution, model, term, estimate, std_error, variance, p_value, model_type
+#
+# IMPORTANT: For GLMs, `extract_glm_results()` writes Odds_Ratio (= exp(coef))
+# but Std_Error is the SE of the LOG-odds coefficient. Meta-analysis requires
+# the estimate and SE on the same scale, so we back-transform to log-odds here.
+# The pooling step works on the log-odds scale; the OR forest-plot helper
+# exponentiates before display.
+################################################################################
+standardize_columns <- function(dt, site, model_name, model_type) {
+  if (model_type == "lm") {
+    dt <- dt %>%
+      rename_with(tolower) %>%
+      rename(
+        std_error = any_of(c("std.error", "std_error")),
+        p_value   = any_of(c("p.value", "p_value"))
+      ) %>%
+      select(any_of(c("term", "estimate", "std_error", "variance", "p_value")))
+
+  } else if (model_type == "glm") {
+    dt <- dt %>%
+      rename(
+        term      = Variable,
+        estimate  = Odds_Ratio,
+        std_error = Std_Error,
+        variance  = Variance,
+        p_value   = P_Value
+      ) %>%
+      mutate(estimate = log(estimate)) %>%   # back-transform OR to log-odds
+      select(term, estimate, std_error, variance, p_value)
+  }
+
+  dt %>%
+    mutate(
+      institution = site,
+      model       = model_name,
+      model_type  = model_type
+    )
+}
+
+################################################################################
+# Clean lang_cat term labels
+# Extracts readable labels from raw R factor names like "lang_cat_6spanish"
+################################################################################
+clean_term_labels <- function(term) {
+  case_when(
+    str_to_lower(term) == "(intercept)" ~ "Intercept",
+    str_detect(str_to_lower(term), "spanish") ~ "Spanish",
+    str_detect(str_to_lower(term), "other.non.english|other_non_english") ~ "Other Non-English",
+    str_detect(str_to_lower(term), "non.english|non_english") ~ "Non-English",
+    # ── More specific Asian subcategories BEFORE the shorter prefixes ──
+    str_detect(str_to_lower(term), "southeast_asian|southeast asian") ~ "Southeast Asian",
+    str_detect(str_to_lower(term), "south_asian|south asian")         ~ "South Asian",
+    str_detect(str_to_lower(term), "east_asian|east asian")           ~ "East Asian",
+    # ──────────────────────────────────────────────────────────────────
+    str_detect(str_to_lower(term), "sub_saharan|sub saharan")           ~ "Sub-Saharan African",
+    str_detect(str_to_lower(term), "continental_european|continental european") ~ "Continental European",
+    str_detect(str_to_lower(term), "mena")                              ~ "MENA",
+    str_detect(str_to_lower(term), "other_asian|other asian")           ~ "Other Asian",
+    str_detect(str_to_lower(term), "all_other|all other")               ~ "All Other Languages",
+    str_detect(str_to_lower(term), "third_lang_cat") ~ "Third Most Frequent Non-English",
+    str_detect(str_to_lower(term), "chinese") ~ "Chinese",
+    str_detect(str_to_lower(term), "vietnamese") ~ "Vietnamese",
+    TRUE ~ term
+  )
+}
+
+################################################################################
+# Load all CSVs matching a filename pattern from the federated input root.
+# Recursive search: each site's files live under federated_input_dir/<SITE>/...
+# Site identity is recovered from the filename prefix (^[^_]+).
+#
+# Tags each row with site name and standardizes the schema.
+# Filters to only lang_cat terms + intercept (set keep_intercept=FALSE to drop).
+# Returns NULL if no files found.
+################################################################################
+load_model_csvs <- function(pattern,
+                            input_dir = federated_input_dir,
+                            keep_intercept = TRUE) {
+  files <- list.files(input_dir, pattern = pattern,
+                      full.names = TRUE, recursive = TRUE)
+  if (length(files) == 0) return(NULL)
+
+  tables <- lapply(files, function(f) {
+    fname      <- basename(f)
+    site       <- str_extract(fname, "^[^_]+")
+    model_name <- fname %>%
+      str_remove(paste0("^", site, "_")) %>%
+      str_remove("\\.csv$")
+
+    dt <- tryCatch(fread(f), error = function(e) {
+      message(sprintf("Could not read %s: %s", fname, conditionMessage(e)))
+      return(NULL)
+    })
+    if (is.null(dt) || nrow(dt) == 0) return(NULL)
+
+    model_type <- detect_model_type(dt)
+    if (is.na(model_type)) {
+      message(sprintf("Could not detect model type for %s — skipping.", fname))
+      return(NULL)
+    }
+
+    std <- standardize_columns(dt, site, model_name, model_type)
+
+    # Filter to lang_cat terms (and intercept if requested)
+    lang_pattern <- "lang_cat|intercept"
+    std <- std %>%
+      filter(str_detect(str_to_lower(term), lang_pattern))
+
+    if (!keep_intercept) {
+      std <- std %>% filter(str_to_lower(term) != "(intercept)")
+    }
+
+    std %>% mutate(term = clean_term_labels(term))
+  })
+
+  bind_rows(tables)
+}
+
+################################################################################
+# Display config — site labels are pseudonymized for the manuscript
+################################################################################
+
+# Null-coalescing operator (base R doesn't have it; tidyverse exports rlang's,
+# but we define our own to keep the script tolerant of being source()d in
+# isolation).
+`%||%` <- function(a, b) if (!is.null(a)) a else b
+
+# FIGURE THREE Helper
+SPANISH_ORANGE <- "#D2691E"
+
+pull_spanish_agg <- function(tbl,
+                             outcome_label,
+                             institution_value = "Aggregate Effect",
+                             term_value        = "Spanish",
+                             estimate_col      = "estimate",
+                             ci_low_col        = "ci_lower",
+                             ci_high_col       = "ci_upper",
+                             p_col             = "p_value",
+                             transform         = function(x) x) {
+
+  needed  <- c("institution", "term", estimate_col, ci_low_col, ci_high_col, p_col)
+  missing <- setdiff(needed, names(tbl))
+  if (length(missing) > 0)
+    stop("Table for '", outcome_label, "' missing columns: ",
+         paste(missing, collapse = ", "))
+
+  row <- tbl %>%
+    filter(institution == institution_value, term == term_value) %>%
+    slice(1)
+
+  if (nrow(row) == 0)
+    stop("No row for '", outcome_label, "' with institution='",
+         institution_value, "' and term='", term_value, "'.")
+
+  tibble::tibble(
+    outcome  = outcome_label,
+    estimate = transform(as.numeric(row[[estimate_col]])),
+    ci_low   = transform(as.numeric(row[[ci_low_col]])),
+    ci_high  = transform(as.numeric(row[[ci_high_col]])),
+    p_value  = as.numeric(row[[p_col]])
+  )
+}
+
+################################################################################
+# detect_model_type_marginal
+# Returns TRUE if the data.table looks like a marginal output from
+# extract_glm_marginal() (identified by the presence of "risk_difference").
+################################################################################
+detect_model_type_marginal <- function(dt) {
+  "risk_difference" %in% tolower(names(dt))
+}
+
+################################################################################
+# load_marginal_csvs
+# Parallel to load_model_csvs() but handles the marginal schema.
+#
+# Marginal CSVs differ from the OR CSVs in three important ways:
+#   1. Site identity lives in the `site` column, not the filename prefix.
+#   2. The language contrast is encoded as target_level / reference_level
+#      rather than a factor-level term name.
+#   3. CIs are pre-computed (rd_ci_lower, rd_ci_upper); no SE-based expansion
+#      is needed for the per-site display rows.
+#
+# Output columns (same schema as load_model_csvs → standardize_columns):
+#   institution, model, term, estimate, std_error, variance, p_value, model_type
+#   plus rd_ci_lower, rd_ci_upper (kept for per-site CI display in
+#   build_combined_marginal), n_obs, p_ref, p_target.
+#
+# `term` is set to the cleaned target_level label (e.g. "Spanish") so that
+# the existing clean_term_labels() mapping and term_filter= arguments work
+# without any changes downstream.
+#
+# `p_value` is NA for marginal outputs because extract_glm_marginal() does not
+# compute a p-value — inference is carried by the bootstrap CI. The meta-
+# analytic pooling step uses rd_se (-> std_error) and does not require p_value.
+################################################################################
+load_marginal_csvs <- function(pattern,
+                               input_dir = federated_input_dir) {
+  files <- list.files(input_dir, pattern = pattern,
+                      full.names = TRUE, recursive = TRUE)
+  if (length(files) == 0) return(NULL)
+
+  tables <- lapply(files, function(f) {
+    fname <- basename(f)
+
+    dt <- tryCatch(fread(f), error = function(e) {
+      message(sprintf("Could not read %s: %s", fname, conditionMessage(e)))
+      return(NULL)
+    })
+    if (is.null(dt) || nrow(dt) == 0) return(NULL)
+
+    if (!detect_model_type_marginal(dt)) {
+      message(sprintf(
+        "File %s does not look like a marginal output (no risk_difference column) — skipping.",
+        fname
+      ))
+      return(NULL)
+    }
+
+    # Normalise column names to lower_snake
+    setnames(dt, tolower(names(dt)))
+
+    # Site comes from the `site` column in the file itself
+    site <- as.character(dt$site[1])
+
+    # model name: strip site prefix + _marginal suffix + .csv
+    model_name <- fname %>%
+      str_remove(paste0("^", site, "_")) %>%
+      str_remove("_marginal\\.csv$") %>%
+      str_remove("\\.csv$")
+
+    # One row per contrast (usually just Spanish vs English, but handle multi-row
+    # files gracefully in case a site ships multiple contrasts in one file).
+    dt %>%
+      mutate(
+        institution = site,
+        model       = model_name,
+        model_type  = "marginal",
+        # Map target_level to the same cleaned labels used by clean_term_labels()
+        term        = clean_term_labels(
+                        paste0("lang_cat_6", str_to_lower(target_level))
+                      ),
+        estimate    = risk_difference,
+        std_error   = rd_se,
+        variance    = rd_variance,
+        p_value     = NA_real_          # bootstrap CI; no Wald p-value
+      ) %>%
+      select(institution, model, term, estimate, std_error, variance,
+             p_value, model_type,
+             # Keep the pre-computed bootstrap CIs for use in per-site display
+             # rows in build_combined_marginal().
+             rd_ci_lower, rd_ci_upper,
+             n_obs, p_ref, p_target)
+  })
+
+  bind_rows(tables)
+}
+```
+
+# Meta-Analysis Functions
+
+These build the per-site CIs and run the pooled meta-analysis via `metafor::rma`.
+The `_linear` family operates on raw coefficients (lm models); the `_or` family
+operates on log-odds and exponentiates only at the display step. Both share
+the same data.frame schema and produce the same wide output: one row per site
+plus an "Aggregate Effect" row, with `term`, `estimate`, `ci_lower`, `ci_upper`,
+and `p_value` columns.
+
+If you have already-tested versions of these functions from the team's previous
+pipeline, replace the bodies here with your existing implementations — the
+calling signature is preserved.
+
+```{r meta_functions}
+################################################################################
+# build_combined_linear: per-site CIs + meta-analytic pooled row, in wide format
+# Input: long-format data.frame from load_model_csvs() (columns: institution,
+# model, term, estimate, std_error, variance, p_value, model_type)
+# Output: rows of (institution, term, estimate, ci_lower, ci_upper, p_value)
+################################################################################
+build_combined_linear <- function(df, digits = 6, method = "REML") {
+  if (is.null(df) || nrow(df) == 0) return(NULL)
+
+  # Per-site CIs
+  per_site <- df %>%
+    mutate(
+      ci_lower = estimate - 1.96 * std_error,
+      ci_upper = estimate + 1.96 * std_error,
+      i2       = NA_real_
+    ) %>%
+    select(institution, term, estimate, ci_lower, ci_upper, p_value, i2) %>%
+    mutate(across(c(estimate, ci_lower, ci_upper), ~ round(.x, digits)))
+
+  # Pooled effect per term via metafor::rma()
+  pooled <- df %>%
+    group_by(term) %>%
+    group_modify(~ {
+      # Drop sites with NA SE / non-positive variance for safety
+      sub <- .x %>% filter(!is.na(std_error), std_error > 0)
+      if (nrow(sub) < 1) {
+        return(tibble(estimate = NA_real_, ci_lower = NA_real_,
+                      ci_upper = NA_real_, p_value = NA_real_))
+      }
+      if (nrow(sub) == 1) {
+        return(tibble(
+          estimate = sub$estimate[1],
+          ci_lower = sub$estimate[1] - 1.96 * sub$std_error[1],
+          ci_upper = sub$estimate[1] + 1.96 * sub$std_error[1],
+          p_value  = sub$p_value[1]
+        ))
+      }
+      fit <- tryCatch(
+        metafor::rma(yi = sub$estimate, sei = sub$std_error, method = method),
+        error = function(e) NULL
+      )
+      if (is.null(fit)) {
+        return(tibble(estimate = NA_real_, ci_lower = NA_real_,
+                      ci_upper = NA_real_, p_value = NA_real_,
+                      i2 = NA_real_))
+      }
+      tibble(
+        estimate = as.numeric(fit$beta),
+        ci_lower = fit$ci.lb,
+        ci_upper = fit$ci.ub,
+        p_value  = fit$pval,
+        i2       = fit$I2
+      )
+    }) %>%
+    ungroup() %>%
+    mutate(institution = "Aggregate Effect") %>%
+    select(institution, term, estimate, ci_lower, ci_upper, p_value, i2) %>%
+    mutate(across(c(estimate, ci_lower, ci_upper), ~ round(.x, digits)))
+
+  bind_rows(per_site, pooled)
+}
+
+################################################################################
+# build_combined_or: identical to _linear but works on log-odds scale and
+# exponentiates the final estimate + CI for OR display.
+################################################################################
+build_combined_or <- function(df, digits = 6, method = "REML") {
+  combined_log <- build_combined_linear(df, digits = digits + 2, method = method)
+  if (is.null(combined_log)) return(NULL)
+  combined_log %>%
+    mutate(
+      estimate = round(exp(estimate), digits),
+      ci_lower = round(exp(ci_lower), digits),
+      ci_upper = round(exp(ci_upper), digits)
+    )
+}
+
+################################################################################
+# Dispatcher: routes to lm or glm pipeline based on model_type column
+################################################################################
+build_combined <- function(df, method_lm = "ML", method_or = "REML", digits = 6) {
+  if (is.null(df) || nrow(df) == 0) return(NULL)
+  model_type <- unique(df$model_type)
+
+  if (length(model_type) > 1) {
+    lm_part  <- df %>% filter(model_type == "lm")
+    glm_part <- df %>% filter(model_type == "glm")
+    return(bind_rows(
+      if (nrow(lm_part)  > 0) build_combined_linear(lm_part,  digits = digits, method = method_lm)  else NULL,
+      if (nrow(glm_part) > 0) build_combined_or(glm_part, digits = digits, method = method_or) else NULL
+    ))
+  }
+
+  if (model_type == "lm")  return(build_combined_linear(df, digits = digits, method = method_lm))
+  if (model_type == "glm") return(build_combined_or(df,    digits = digits, method = method_or))
+  NULL
+}
+
+################################################################################
+# build_combined_marginal
+# Meta-analyses risk differences across sites via metafor::rma() (REML).
+#
+# Per-site rows: use the pre-computed bootstrap CIs (rd_ci_lower, rd_ci_upper)
+# from load_marginal_csvs() rather than re-deriving ±1.96*SE, because the
+# bootstrap distribution may not be symmetric.
+#
+# Pooled "Aggregate Effect" row: uses metafor's normal-approximation CI via
+# rd_se (std_error), which is appropriate for the random-effects pooling step.
+# The single-site fallback also uses ±1.96*SE because rd_ci_lower/rd_ci_upper
+# are not available inside the group_modify context (only std_error is).
+#
+# Output schema matches build_combined_linear():
+#   institution, term, estimate, ci_lower, ci_upper, p_value, i2
+################################################################################
+build_combined_marginal <- function(df, digits = 6, method = "REML") {
+  if (is.null(df) || nrow(df) == 0) return(NULL)
+
+  # Per-site rows — use the pre-computed bootstrap CIs carried through from
+  # load_marginal_csvs(). These are available here because group_modify hasn't
+  # been called yet; we select them out before the pooling step below.
+  per_site <- df %>%
+    mutate(
+      ci_lower = rd_ci_lower,
+      ci_upper = rd_ci_upper,
+      i2       = NA_real_
+    ) %>%
+    select(institution, term, estimate, ci_lower, ci_upper, p_value, i2) %>%
+    mutate(across(c(estimate, ci_lower, ci_upper), ~ round(.x, digits)))
+
+  # Pooled effect per term via metafor::rma().
+  # Note: inside group_modify only the standardized columns are available
+  # (estimate, std_error, variance, p_value). rd_ci_lower/rd_ci_upper were
+  # already consumed above, so the single-site fallback uses ±1.96*SE instead.
+  pooled <- df %>%
+    group_by(term) %>%
+    group_modify(~ {
+      sub <- .x %>% filter(!is.na(std_error), std_error > 0)
+      if (nrow(sub) < 1) {
+        return(tibble(estimate = NA_real_, ci_lower = NA_real_,
+                      ci_upper = NA_real_, p_value  = NA_real_,
+                      i2       = NA_real_))
+      }
+      if (nrow(sub) == 1) {
+        # Only one site contributed — fall back to Wald CI from the bootstrap SE
+        return(tibble(
+          estimate = sub$estimate[1],
+          ci_lower = sub$estimate[1] - 1.96 * sub$std_error[1],
+          ci_upper = sub$estimate[1] + 1.96 * sub$std_error[1],
+          p_value  = NA_real_,
+          i2       = NA_real_
+        ))
+      }
+      fit <- tryCatch(
+        metafor::rma(yi = sub$estimate, sei = sub$std_error, method = method),
+        error = function(e) NULL
+      )
+      if (is.null(fit)) {
+        return(tibble(estimate = NA_real_, ci_lower = NA_real_,
+                      ci_upper = NA_real_, p_value  = NA_real_,
+                      i2       = NA_real_))
+      }
+      tibble(
+        estimate = as.numeric(fit$beta),
+        ci_lower = fit$ci.lb,
+        ci_upper = fit$ci.ub,
+        p_value  = fit$pval,
+        i2       = fit$I2
+      )
+    }) %>%
+    ungroup() %>%
+    mutate(institution = "Aggregate Effect") %>%
+    select(institution, term, estimate, ci_lower, ci_upper, p_value, i2) %>%
+    mutate(across(c(estimate, ci_lower, ci_upper), ~ round(.x, digits)))
+
+  bind_rows(per_site, pooled)
+}
+```
