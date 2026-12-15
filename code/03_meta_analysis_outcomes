@@ -1,0 +1,827 @@
+---
+title: "Meta-analysis, figures and pooled descriptive results"
+output:
+  html_document:
+    toc: true
+    code_folding: hide
+---
+
+```{r knitr-setup, include = FALSE}
+knitr::opts_chunk$set(dev = "ragg_png", echo = TRUE, message = TRUE, warning = FALSE, fig.width = 10, fig.height = 6)
+```
+
+# What this script does
+
+1. Reads every site's `<site>_results_registry.csv` (one row per analysis per site: the estimate for SLP vs ELP, its
+   SE and CI on the analysis scale) and pools each analysis across sites with random-effects meta-analysis.
+   One table, `pooled_outputs/results/results_master.csv`, holds every pooled estimate.
+2. Draws every figure (PNG at 600 dpi for the Supplement, PDF for the main figures) into `pooled_outputs/figures/`.
+3. Pools the descriptive site files the eTables need (exclusions, RASS documentation, COVID-19 by era, procedural
+   stays, IPW and overlap-weight diagnostics, hospital-level results ...).
+
+Everything is saved in `pooled_outputs/results/meta_results.rds` for `30_tables_document.Rmd`.
+
+The registry carries each model's estimate and SE (the robust SE where the model used one) plus the marginal risk
+differences, so the per-model coefficient files the sites also write are not needed here.
+
+```{r setup}
+source(file.path(if (exists("central_root_override")) central_root_override else
+  file.path(rprojroot::find_root(rprojroot::has_dir("language_preference_deep_sedation_rr")), "language_preference_deep_sedation_rr"),
+  "code", "central", "00_central_setup.R"))
+R <- list()                                         # everything the tables document needs
+```
+
+# 1. Pool every analysis in the registry
+
+```{r catalog}
+# One row per analysis shown anywhere. term defaults to the Spanish coefficient; family groups the summary forest
+# plot; fig = figure file name (NA = no figure of its own); unit + arrows label the x-axis.
+pp <- "Difference in time in deep sedation, percentage points"
+SED <- c("More deep sedation for ELP", "More deep sedation for SLP")
+cat_row <- function(analysis, term, label, family, unit, fig, arrows)
+  data.table(analysis = analysis, term = term, label = label, family = family, unit = unit, fig = fig, arrows = list(arrows))
+catalog <- rbindlist(lapply(list(
+  # primary
+  list("primary_model_adjusted", "lang_cat_6spanish", "Primary analysis (adjusted)", "Primary", pp, "fig2_primary_adjusted", SED),
+  list("primary_model_unadjusted", "lang_cat_6spanish", "Unadjusted", "Primary", pp, "efig_primary_unadjusted", SED),
+  # secondary
+  list("secondary_model_vfd", "lang_cat_6spanish", "Ventilator-free days at day 28", "Secondary", "Difference in ventilator-free days at day 28", "efig_secondary_vfd", c("More VFDs for ELP", "More VFDs for SLP")),
+  list("secondary_model_imv_time", "lang_cat_6spanish", "Total time on IMV", "Secondary", "Difference in total time on IMV, hours", "efig_secondary_imv_hours", c("Longer IMV for ELP", "Longer IMV for SLP")),
+  list("secondary_model_inhospital_mortality", "marginal_rd", "In-hospital mortality", "Secondary", "Risk difference in in-hospital mortality, percentage points", "efig_secondary_mortality_rd", c("Higher risk for ELP", "Higher risk for SLP")),
+  list("secondary_model_trach", "marginal_rd", "Tracheostomy", "Secondary", "Risk difference in tracheostomy, percentage points", "efig_secondary_trach_rd", c("Higher risk for ELP", "Higher risk for SLP")),
+  list("secondary_model_reintubation", "marginal_rd", "Reintubation", "Secondary", "Risk difference in reintubation, percentage points", "efig_secondary_reintubation_rd", c("Higher risk for ELP", "Higher risk for SLP")),
+  # exploratory
+  list("exploratory_model_6mhfd", "lang_cat_6spanish", "Hospital-free days at 6 months (exploratory)", "Exploratory", "Difference in hospital-free days at 6 months", "efig_exploratory_6mhfd", c("More HFDs for ELP", "More HFDs for SLP")),
+  list("exploratory_model_benzo_odds", "marginal_rd", "Continuous benzodiazepine started", "Exploratory", "Risk difference, percentage points", "efig_exploratory_benzo_rd", c("Higher risk for ELP", "Higher risk for SLP")),
+  list("exploratory_model_propofol", "lang_cat_6spanish", "Mean propofol dose, mcg/kg/min", "Exploratory", "Difference in mean propofol dose, mcg/kg/min", "efig_exploratory_propofol", c("Higher dose for ELP", "Higher dose for SLP")),
+  list("exploratory_model_total_benzos_received", "lang_cat_6spanish", "Benzodiazepines, mg lorazepam equivalents (48 h)", "Exploratory", "Difference in lorazepam equivalents, mg", "efig_exploratory_total_benzos", c("Higher dose for ELP", "Higher dose for SLP")),
+  list("exploratory_model_mme", "lang_cat_6spanish", "Continuous opioids, MME (48 h)", "Exploratory", "Difference in morphine milligram equivalents, mg", "efig_exploratory_mme", c("Higher dose for ELP", "Higher dose for SLP")),
+  # subgroups
+  list("subgroup_model_hispanic_cohort", "lang_cat_6spanish", "Hispanic patients only", "Subgroup", pp, "efig_subgroup_hispanic", SED),
+  list("subgroup_model_micu_cohort", "lang_cat_6spanish", "Medical ICU only", "Subgroup", pp, "efig_subgroup_micu", SED),
+  list("subgroup_model_arf_cohort", "lang_cat_6spanish", "Acute respiratory failure only", "Subgroup", pp, "efig_subgroup_arf", SED),
+  list("subgroup_model_pre_pandemic_cohort", "lang_cat_6spanish", "Pre-pandemic (before Mar 2020)", "Subgroup", pp, NA, SED),
+  list("subgroup_model_pandemic_cohort", "lang_cat_6spanish", "Pandemic (Mar 2020-Dec 2021)", "Subgroup", pp, NA, SED),
+  list("subgroup_model_endemic_cohort", "lang_cat_6spanish", "Endemic (2022 onward)", "Subgroup", pp, NA, SED),
+  list("subgroup_model_pandemic_no_covid_cohort", "lang_cat_6spanish", "Pandemic period, without COVID-19", "Subgroup", pp, "efig_pandemic_no_covid", SED),
+  list("subgroup_model_rass_2hrs_cohort", "lang_cat_6spanish", "First RASS within 2 hours", "Cohort definition", pp, "efig_sens_rass_2hrs", SED),
+  list("subgroup_model_no_neuro_cohort", "lang_cat_6spanish", "Excluding neurological ICUs", "Cohort definition", pp, "efig_sens_no_neuro", SED),
+  list("subgroup_model_no_cont_nmba_cohort", "lang_cat_6spanish", "Excluding continuous NMBA", "Cohort definition", pp, "efig_sens_no_cont_nmba", SED),
+  list("subgroup_model_only_cont_nmba_cohort", "lang_cat_6spanish", "Continuous NMBA only", "Cohort definition", pp, NA, SED),
+  # sensitivity: outcome definition
+  list("sensitivity_model_72hr_obs", "lang_cat_6spanish", "Hours 4-72 instead of 4-48", "Outcome definition", pp, "efig_sens_72hr", SED),
+  list("sensitivity_model_rass_imputation", "lang_cat_6spanish", "Intubation RASS imputed as -1", "Outcome definition", pp, "efig_sens_rass_imputation", SED),
+  list("sensitivity_model_full_48", "lang_cat_6spanish", "Completed 48 hours (IPW for completion)", "Outcome definition", pp, "efig_sens_full_48hr", SED),
+  list("sensitivity_model_total_hours_deep_sedation", "lang_cat_6spanish", "Hours in deep sedation (outcome in hours)", "Outcome definition", "Difference in hours in deep sedation", "efig_sens_total_hours", c("More hours for ELP", "More hours for SLP")),
+  list("sensitivity_model_weighted_deep_sedation", "marginal_rd", "Time-weighted mean RASS <= -3", "Outcome definition", "Risk difference, percentage points", "efig_sens_weighted_rass_rd", c("Higher risk for ELP", "Higher risk for SLP")),
+  # sensitivity: confounding
+  list("rr_individual_elixhauser", "lang_cat_6spanish", "Individual Elixhauser comorbidities", "Confounding", pp, "efig_rr_individual_elixhauser", SED),
+  list("rr_ps_overlap_weighted", "lang_cat_6spanish", "Overlap-weighted propensity score", "Confounding", pp, "efig_rr_ps_overlap", SED),
+  list("rr_ps_overlap_weighted_dr", "lang_cat_6spanish", "Overlap weights + outcome covariates", "Confounding", pp, NA, SED),
+  list("rr_no_race_no_svi", "lang_cat_6spanish", "Without race and social vulnerability", "Confounding", pp, "efig_rr_no_race_svi", SED),
+  list("rr_covid_adjusted", "lang_cat_6spanish", "Adjusted for COVID-19", "Confounding", pp, "efig_rr_covid_adjusted", SED),
+  list("rr_sofa_instead_of_laps2", "lang_cat_6spanish", "SOFA instead of LAPS2", "Confounding", pp, NA, SED),
+  list("sensitivity_model_ethnicity_inclusion", "lang_cat_6spanish", "Adjusted for ethnicity", "Confounding", pp, "efig_sens_ethnicity", SED),
+  list("sensitivity_model_no_unknown_ethnicity_cohort", "lang_cat_6spanish", "Adjusted for ethnicity, known ethnicity only", "Confounding", pp, "efig_sens_no_unknown_ethnicity", SED),
+  list("sensitivity_model_ethnicity_reclass_cohort", "lang_cat_6spanish", "Adjusted for ethnicity, SLP reclassified as Hispanic", "Confounding", pp, "efig_sens_ethnicity_reclass", SED),
+  # sensitivity: cohort definition
+  list("sensitivity_model_primary_all_icus", "lang_cat_6spanish", "Including ICUs without SLP patients", "Cohort definition", pp, "efig_sens_all_icus", SED),
+  list("subgroup_model_no_ct_cohort", "lang_cat_6spanish", "Excluding CT ICUs and cardiac surgery", "Cohort definition", pp, "efig_rr_no_ct", SED),
+  list("subgroup_model_incl_icu_late_cohort", "lang_cat_6spanish", "Including >4 h outside the ICU", "Cohort definition", pp, "efig_rr_icu_late", SED),
+  list("subgroup_model_no_long_or_cohort", "lang_cat_6spanish", "Excluding >=4 h procedural time", "Cohort definition", pp, "efig_rr_no_long_procedure", SED),
+  # exposure definition
+  list("sensitivity_model_lang_cat_2", "lang_cat_2spanish", "SLP (3-group model)", "Exposure definition", pp, NA, SED),
+  list("sensitivity_model_lang_cat_2", "lang_cat_2other non-english", "Other non-English (3-group model)", "Exposure definition", pp, NA, c("More deep sedation for ELP", "More for other non-English")),
+  list("rr_elp_hispanic_vs_nonhispanic", "ethnicity_categoryhispanic", "Hispanic vs non-Hispanic, both ELP", "Exposure definition", pp, "efig_rr_elp_hispanic", c("More deep sedation, non-Hispanic", "More deep sedation, Hispanic")),
+  # multilevel
+  list("rr_nested_random_effects", "slp", "Multilevel model (hospital and ICU random effects)", "Multilevel", pp, NA, SED)
+), function(x) do.call(cat_row, x)))
+catalog[, fig := as.character(fig)]
+```
+
+```{r pool-registry}
+registry <- read_stem("results_registry", required = TRUE)
+registry[, `:=`(estimate = num(estimate), std_error = num(std_error), ci_lower = num(ci_lower), ci_upper = num(ci_upper),
+                n_obs = num(n_obs))]
+status_tab <- dcast(registry[, .(site, analysis, term = fifelse(is.na(term), "", term), status)],
+                    analysis + term ~ site, value.var = "status", fun.aggregate = function(x) x[1], fill = "missing")
+R$status_by_site <- status_tab
+ok <- registry[status == "ok" & is.finite(estimate) & is.finite(std_error)]
+
+pooled <- ok[, {
+  p <- pool_re(estimate, std_error, site)
+  w <- attr(p, "weights")
+  cbind(p, sites = paste(site[is.finite(estimate)], collapse = ";"),
+        n_obs_total = sum(n_obs, na.rm = TRUE))
+}, by = .(analysis_group, analysis, cohort, outcome, term, scale)]
+pooled[, `:=`(est_display = to_display(estimate, scale), lo_display = to_display(ci_lower, scale),
+              hi_display = to_display(ci_upper, scale))]
+pooled <- merge(pooled, catalog[, .(analysis, term, label, family, unit, fig)], by = c("analysis", "term"), all.x = TRUE)
+pooled[is.na(label), label := paste(analysis, term)]
+R$pooled <- pooled
+fwrite(pooled, file.path(pooled_results_dir, "results_master.csv"))
+
+# Per-site weights for every analysis (Figure 2 shows them for the primary analysis)
+site_weights <- ok[, { p <- pool_re(estimate, std_error, site); w <- attr(p, "weights")
+  .(site = names(w), weight_pct = as.numeric(w)) }, by = .(analysis, term)]
+R$site_weights <- site_weights
+
+message("Pooled ", nrow(pooled), " analysis/term combinations; method: ", META_METHOD, if (META_TEST == "knha") " + HKSJ" else " (Wald z)")
+missing_cat <- catalog[!pooled, on = c("analysis", "term")]
+if (nrow(missing_cat)) message("In the catalog but not estimated at any site: ", paste(missing_cat$analysis, collapse = ", "))
+knitr::kable(pooled[order(family, label), .(family, label, k, est = round(est_display, 2), lo = round(lo_display, 2),
+                                            hi = round(hi_display, 2), p = fmt_p(p_value), I2 = round(i2), tau2 = signif(tau2, 3))])
+```
+
+# 2. Forest plot helpers
+
+```{r plot-helpers}
+# rows: one row per site (site, estimate, ci_lower, ci_upper on the analysis scale) + the pooled row from pool_re().
+forest_data <- function(an, tm) {
+  s <- ok[analysis == an & term == tm, .(site, estimate, ci_lower, ci_upper, scale)]
+  p <- pooled[analysis == an & term == tm]
+  if (!nrow(s) || !nrow(p)) return(NULL)
+  d <- rbind(s[, .(label = site_label(site), estimate, ci_lower, ci_upper, pooled = FALSE)],
+             p[, .(label = AGG, estimate, ci_lower, ci_upper, pooled = TRUE)])
+  sc <- s$scale[1]
+  d[, `:=`(estimate = to_display(estimate, sc), ci_lower = to_display(ci_lower, sc), ci_upper = to_display(ci_upper, sc))]
+  d[, label := factor(label, levels = c(sort(unique(label[!pooled]), decreasing = TRUE), AGG))]
+  attr(d, "scale") <- sc; attr(d, "pooled") <- p
+  d
+}
+
+# Axis range with the null line inside and at least 25% of the axis on each side of it, so both arrows fit
+pad_range <- function(v, null = 0, log_x = FALSE) {
+  tr <- if (log_x) log10 else identity; inv <- if (log_x) function(z) 10^z else identity
+  v <- tr(v[is.finite(v) & (!log_x | v > 0)]); n0 <- tr(null)
+  lo <- min(v, n0); hi <- max(v, n0); span <- hi - lo; if (span == 0) span <- 1
+  lo <- min(lo, n0 - 0.25 * span); hi <- max(hi, n0 + 0.25 * span)
+  inv(c(lo, hi) + c(-1, 1) * (hi - lo) * 0.03)
+}
+
+bold_pooled_axis <- function(lvls) suppressWarnings(element_text(face = ifelse(lvls == AGG, "bold", "plain"), colour = "black"))
+
+arrow_layers <- function(xr, arrows, log_x = FALSE, null = 0, y_arrow = 0.25, y_text = -0.35, size = 3.6) {
+  if (is.null(arrows) || length(arrows) != 2) return(list())
+  tr <- if (log_x) log10 else identity; inv <- if (log_x) function(v) 10^v else identity
+  lo <- tr(xr[1]); hi <- tr(xr[2]); n0 <- tr(null); span <- hi - lo; gap <- span * 0.02
+  L <- c(n0 - gap, lo + span * 0.02); Rr <- c(n0 + gap, hi - span * 0.02)
+  arw <- arrow(length = unit(0.22, "cm"), type = "closed")
+  out <- list()
+  if (L[1] > L[2]) out <- c(out, list(
+    annotate("segment", x = inv(L[1]), xend = inv(L[2]), y = y_arrow, yend = y_arrow, arrow = arw, colour = "grey40", linewidth = 0.6),
+    annotate("text", x = inv(n0 - 2 * gap), y = y_text, label = arrows[1], hjust = 1, size = size, fontface = "italic", colour = "grey25")))
+  if (Rr[2] > Rr[1]) out <- c(out, list(
+    annotate("segment", x = inv(Rr[1]), xend = inv(Rr[2]), y = y_arrow, yend = y_arrow, arrow = arw, colour = "grey40", linewidth = 0.6),
+    annotate("text", x = inv(n0 + 2 * gap), y = y_text, label = arrows[2], hjust = 0, size = size, fontface = "italic", colour = "grey25")))
+  out
+}
+
+forest_plot <- function(d, x_title, arrows = NULL) {
+  if (is.null(d)) return(NULL)
+  sc <- attr(d, "scale"); log_x <- identical(sc, "log_odds_ratio"); null <- null_value(sc)
+  xr <- pad_range(c(d$ci_lower, d$ci_upper), null, log_x)
+  lv <- levels(d$label)
+  p <- ggplot(d, aes(x = estimate, y = label)) +
+    geom_vline(xintercept = null, linetype = "dashed", colour = "grey50") +
+    geom_errorbarh(aes(xmin = ci_lower, xmax = ci_upper), height = 0.2) +
+    geom_point(aes(shape = pooled, size = pooled)) +
+    scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 18), guide = "none") +
+    scale_size_manual(values = c(`FALSE` = 2.6, `TRUE` = 5), guide = "none") +
+    scale_y_discrete(expand = expansion(add = c(if (is.null(arrows)) 0.6 else 1.6, 0.6))) +
+    arrow_layers(xr, arrows, log_x, null) +
+    coord_cartesian(xlim = xr, clip = "off") +
+    labs(x = x_title, y = NULL) +
+    theme(panel.grid.minor = element_blank(), axis.text.y = bold_pooled_axis(lv), plot.margin = margin(10, 20, 10, 10))
+  if (log_x) p <- p + scale_x_log10()
+  p
+}
+
+# Column headers for the table beside a forest plot
+est_header <- function(unit, scale) {
+  if (identical(scale, "log_odds_ratio")) return("Odds ratio\n(95% CI)")
+  u <- tolower(unit)
+  lab <- if (grepl("^risk difference", u)) "Risk difference, pp"
+    else if (grepl("percentage points", u) && !grepl("per 10 percentage", u)) "Difference, pp"
+    else if (grepl("days", u)) "Difference, days"
+    else if (grepl("hours", u)) "Difference, h"
+    else if (grepl("mcg/kg/min", u)) "Difference,\nmcg/kg/min"
+    else if (grepl("mg", u)) "Difference, mg"
+    else "Difference"
+  paste0(lab, "\n(95% CI)")
+}
+n_headers_for <- function(an, tm) {
+  if (tm == "ethnicity_categoryhispanic") return(c(n_ref = "Non-Hispanic,\nNo.", n_target = "Hispanic,\nNo."))
+  if (grepl("other non-english", tm)) return(c(n_ref = "ELP,\nNo.", n_target = "Other non-\nEnglish, No."))
+  c(n_ref = "ELP,\nNo.", n_target = "SLP,\nNo.")
+}
+
+# Forest plot with a table of site sample sizes, random-effects weights and estimates (the Figure 2 layout).
+# Group sizes come from the registry; marginal risk-difference rows have none, so they borrow them from the same
+# model's language term. Analyses with a continuous exposure (percent deep sedation) show the total N instead.
+forest_with_table <- function(an, tm, x_title, arrows, title = NULL) {
+  d <- forest_data(an, tm); if (is.null(d)) return(NULL)
+  sc <- attr(d, "scale"); p_row <- attr(d, "pooled"); digits <- if (identical(sc, "log_odds_ratio")) 2 else 1
+  site_rows <- ok[analysis == an & term == tm]
+  no_n <- function(x) all(is.na(x) | !nzchar(trimws(as.character(x))))   # blank cells read back as NA or ""
+  n_src <- site_rows
+  if (no_n(n_src$n_ref) && tm == "marginal_rd") n_src <- ok[analysis == an & term == "lang_cat_6spanish"]
+  continuous <- no_n(n_src$n_ref) && no_n(n_src$n_target)
+  if (continuous) {
+    n_tab <- site_rows[, .(label = site_label(site), n_obs = as.character(n_obs))]
+    hdr_n <- c(n_obs = "No.")
+  } else {
+    n_tab <- n_src[, .(label = site_label(site), n_ref = as.character(n_ref), n_target = as.character(n_target))]
+    hdr_n <- n_headers_for(an, tm)
+  }
+  w_tab <- site_weights[analysis == an & term == tm, .(label = site_label(site), weight_pct)]
+  tab <- merge(merge(data.table(label = levels(d$label)), n_tab, by = "label", all.x = TRUE), w_tab, by = "label", all.x = TRUE)
+  tab <- merge(tab, d[, .(label = as.character(label), estimate, ci_lower, ci_upper)], by = "label", all.x = TRUE)
+  show_n <- function(x) ifelse(is.na(num(x)), ifelse(is.na(x), "", x), fmt_int(num(x)))
+  n_cols <- names(hdr_n)
+  for (cc in n_cols) {                                # totals as in Figure 2: suppressed "<10" cells are not added
+    tot <- sum(num(tab[[cc]]), na.rm = TRUE)
+    set(tab, j = cc, value = show_n(tab[[cc]]))
+    set(tab, i = which(tab$label == AGG), j = cc, value = fmt_int(tot))
+  }
+  tab[, `:=`(weight = ifelse(is.na(weight_pct), ifelse(label == AGG, "100", ""), fmt_num(weight_pct, 1)),
+             est_ci = fmt_ci(estimate, ci_lower, ci_upper, digits))]
+  tab[, label := factor(label, levels = levels(d$label))]
+  keep <- c(n_cols, "weight", "est_ci")
+  long <- melt(tab[, c("label", keep), with = FALSE], id.vars = "label", variable.name = "col", value.name = "txt")
+  # Columns at fixed x positions (in "character" units) so the wide CI column gets the room it needs; two-line
+  # headers so neighbouring headers cannot overlap.
+  COL_X <- if (length(n_cols) == 2) c(n_ref = 0.9, n_target = 2.5, weight = 4.0, est_ci = 6.6)
+           else c(n_obs = 0.9, weight = 2.4, est_ci = 5.0)
+  x_max <- if (length(n_cols) == 2) 8.2 else 6.6
+  long[, x := COL_X[as.character(col)]]
+  p_tab <- ggplot(long, aes(x = x, y = label, label = txt)) +
+    geom_text(aes(fontface = ifelse(label == AGG, "bold", "plain")), size = 3.6, family = BASE_FONT) +
+    scale_x_continuous(position = "top", limits = c(0, x_max), expand = expansion(0),
+                       breaks = COL_X[keep], labels = c(hdr_n, "Weight,\n%", est_header(x_title, sc))) +
+    scale_y_discrete(expand = expansion(add = c(if (is.null(arrows) || !length(arrows)) 0.6 else 1.6, 0.6))) +
+    coord_cartesian(clip = "off") +
+    labs(x = NULL, y = NULL) + theme_void(base_family = BASE_FONT) +
+    theme(axis.text.x.top = element_text(face = "bold", size = 10.5, lineheight = 0.9, vjust = 0),
+          plot.margin = margin(10, 6, 10, 0))
+  p_for <- forest_plot(d, x_title, arrows) + theme(plot.margin = margin(10, 4, 10, 10))
+  sub <- bquote("Random-effects meta-analysis (" * .(p_row$method) * "); " * I^2 * " = " * .(sprintf("%.0f%%", p_row$i2)) * ", " *
+                 tau^2 * " = " * .(sprintf("%.2f", p_row$tau2)) * ", k = " * .(p_row$k) * " health systems")
+  TAB_W <- 2.1 * x_max / 8.2
+  (p_for | p_tab) + plot_layout(widths = c(3, TAB_W)) +
+    plot_annotation(title = title, caption = sub,
+                    theme = theme(plot.title = element_text(face = "bold", size = 13, hjust = 0, family = BASE_FONT)))
+}
+
+make_forest <- function(an, tm = "lang_cat_6spanish", name = NULL, height = NULL) {
+  cat_row <- catalog[analysis == an & term == tm]
+  d <- forest_data(an, tm)
+  if (is.null(d)) { message("  no data for ", an, " / ", tm); return(NULL) }
+  arrows <- cat_row$arrows[[1]]; if (!length(arrows)) arrows <- NULL
+  p <- forest_with_table(an, tm, cat_row$unit, arrows)
+  nm <- name %||% cat_row$fig
+  if (!is.na(nm)) save_fig(p, nm, width = 13, height = height %||% (2.4 + 0.45 * nrow(d)))
+  p
+}
+```
+
+# 3. Main figures
+
+## Figure 2: primary analysis with site sample sizes and weights
+
+```{r figure-2, fig.height = 7, fig.width = 12}
+f2 <- forest_with_table("primary_model_adjusted", "lang_cat_6spanish", pp, SED)
+if (!is.null(f2)) { print(f2); save_fig(f2, "fig2_primary_adjusted", width = 13, height = 2.4 + 0.45 * (length(SITES) + 1)) }
+```
+
+## Figure 3: association by pandemic era
+
+```{r figure-3, fig.height = 20, fig.width = 13}
+era_an <- c("Pre-pandemic" = "subgroup_model_pre_pandemic_cohort", "Pandemic" = "subgroup_model_pandemic_cohort",
+            "Endemic" = "subgroup_model_endemic_cohort")
+# One panel per period, each laid out like Figure 2 (site sample sizes, random-effects weight, estimate with
+# 95% CI, and direction labels), stacked as panels A-C, so every panel carries
+# 95% CI and weight columns and an informative panel label.
+era_titles <- c("Pre-pandemic" = "A. Pre-pandemic period (before March 1, 2020)",
+                "Pandemic"     = "B. Pandemic period (March 1, 2020, to December 31, 2021)",
+                "Endemic"      = "C. Endemic period (January 1, 2022, onward)")
+era_rows <- vapply(era_an, function(a) { d <- forest_data(a, "lang_cat_6spanish"); if (is.null(d)) 0L else nrow(d) }, integer(1))
+era_panels <- lapply(names(era_an), function(e)
+  if (era_rows[[e]] == 0) NULL else forest_with_table(era_an[[e]], "lang_cat_6spanish", pp, SED, title = era_titles[[e]]))
+has <- !vapply(era_panels, is.null, logical(1))
+fig3 <- NULL
+if (any(has)) {
+  panel_h <- 2.4 + 0.40 * era_rows[has]                     # same row spacing as Figure 2, slightly tighter
+  fig3 <- wrap_plots(lapply(era_panels[has], function(p) wrap_elements(full = patchworkGrob(p))),
+                     ncol = 1, heights = panel_h)
+  print(fig3); save_fig(fig3, "fig3_era", width = 13, height = sum(panel_h))
+}
+R$era_pooled <- pooled[analysis %in% era_an, .(label, k, est_display, lo_display, hi_display, p_value, i2, tau2)]
+```
+
+## eFigure 14: secondary outcomes (6-month hospital-free days is exploratory and shown separately)
+
+```{r figure-4, fig.height = 8}
+sec_pull <- function(an, tm, lab, f = identity) { p <- pooled[analysis == an & term == tm]
+  if (!nrow(p)) return(NULL); data.table(outcome = lab, est = f(p$est_display), lo = f(p$lo_display), hi = f(p$hi_display), p = p$p_value) }
+panelA <- rbindlist(list(sec_pull("secondary_model_trach", "marginal_rd", "Tracheostomy"),
+                         sec_pull("secondary_model_inhospital_mortality", "marginal_rd", "In-hospital mortality"),
+                         sec_pull("secondary_model_reintubation", "marginal_rd", "Reintubation")))
+panelB <- rbindlist(list(sec_pull("secondary_model_imv_time", "lang_cat_6spanish", "Total time on IMV", function(x) x / 24),
+                         sec_pull("secondary_model_vfd", "lang_cat_6spanish", "Ventilator-free days at day 28")))
+sec_panel <- function(df, x_title, arrows) {
+  if (is.null(df) || !nrow(df)) return(NULL)
+  df[, outcome := factor(outcome, levels = rev(outcome))]
+  xr <- pad_range(c(df$lo, df$hi))
+  ggplot(df, aes(x = est, y = outcome)) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+    geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0.2, linewidth = 0.8) +
+    geom_point(size = 3.4) +
+    scale_y_discrete(expand = expansion(add = c(1.4, 0.5))) +
+    arrow_layers(xr, arrows) + coord_cartesian(xlim = xr, clip = "off") +
+    labs(x = x_title, y = NULL) + theme(panel.grid.minor = element_blank(), axis.text.y = element_text(size = 13, colour = "black"))
+}
+fig4 <- NULL
+pa <- sec_panel(panelA, "Risk difference, percentage points", c("Higher risk for ELP", "Higher risk for SLP"))
+pb <- sec_panel(panelB, "Difference in days", c("More days for ELP", "More days for SLP"))
+if (!is.null(pa) && !is.null(pb)) {
+  fig4 <- (pa / pb) + plot_annotation(tag_levels = "A")
+  print(fig4); save_fig(fig4, "efig_secondary_summary", width = 10, height = 8)   # eFigure 14
+}
+R$fig4_values <- rbind(panelA[, panel := "A: risk difference, pp"], panelB[, panel := "B: days"], fill = TRUE)
+```
+
+# 4. Supplement forest plots (one per catalog row with a figure name)
+
+```{r efig-forests, results = "hide"}
+for (i in which(!is.na(catalog$fig) & catalog$analysis != "primary_model_adjusted"))
+  make_forest(catalog$analysis[i], catalog$term[i])
+```
+
+## Other non-English and Spanish against ELP, 3-group model
+
+```{r efig-lang-cat-2}
+lc2_terms <- c("lang_cat_2spanish" = "SLP", "lang_cat_2other non-english" = "Other non-English")
+lc2 <- rbindlist(lapply(names(lc2_terms), function(tm) {
+  d <- forest_data("sensitivity_model_lang_cat_2", tm); if (is.null(d)) NULL else copy(d)[, group := lc2_terms[[tm]]] }))
+if (nrow(lc2)) {
+  xr <- pad_range(c(lc2$ci_lower, lc2$ci_upper))
+  p_lc2 <- ggplot(lc2, aes(x = estimate, y = label, colour = group)) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+    geom_errorbarh(aes(xmin = ci_lower, xmax = ci_upper), height = 0.25, position = position_dodge(0.5)) +
+    geom_point(aes(shape = pooled, size = pooled), position = position_dodge(0.5)) +
+    scale_colour_manual(values = c("SLP" = "#D2691E", "Other non-English" = "#4682B4"), name = "Compared with ELP") +
+    scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 18), guide = "none") +
+    scale_size_manual(values = c(`FALSE` = 2.4, `TRUE` = 4.5), guide = "none") +
+    scale_y_discrete(expand = expansion(add = c(1.6, 0.6))) +
+    arrow_layers(xr, c("More deep sedation for ELP", "More deep sedation for non-English")) +
+    coord_cartesian(xlim = xr, clip = "off") + labs(x = pp, y = NULL) +
+    theme(legend.position = "bottom", panel.grid.minor = element_blank(), axis.text.y = bold_pooled_axis(levels(lc2$label)))
+  print(p_lc2); save_fig(p_lc2, "efig_sens_lang_cat_2", width = 10, height = 2.6 + 0.5 * (length(SITES) + 1))
+}
+```
+
+## Percent deep sedation and the secondary outcomes
+
+```{r efig-pds-secondary, results = "hide"}
+pds_out <- c(vent_free_days_28 = "Ventilator-free days at day 28", run_hrs = "Total time on IMV, hours",
+             trached = "Tracheostomy", death_during_admission = "In-hospital death")
+pds_rows <- list()
+for (oc in names(pds_out)) {
+  an_term <- paste0("rr_pds_secondary_", oc, "_with_pds_pds_term")
+  is_bin <- oc %in% c("trached", "death_during_admission")
+  catalog <- rbind(catalog, cat_row(an_term, "pds48_per10", paste0(pds_out[[oc]], ", per 10 pp more deep sedation"),
+    "Deep sedation and secondary outcomes",
+    if (is_bin) paste0("Odds ratio for ", tolower(pds_out[[oc]]), " per 10 percentage points of deep sedation")
+    else paste0("Difference in ", tolower(pds_out[[oc]]), " per 10 percentage points of deep sedation"),
+    paste0("efig_pds_", oc), character(0)))
+  make_forest(an_term, "pds48_per10")
+  # language estimate without and with % deep sedation in the model (difference method, descriptive)
+  a <- pooled[analysis == paste0("rr_pds_secondary_", oc, "_language_only") & term == "lang_cat_6spanish"]
+  b <- pooled[analysis == paste0("rr_pds_secondary_", oc, "_with_pds") & term == "lang_cat_6spanish"]
+  t <- pooled[analysis == an_term]
+  if (nrow(t)) pds_rows[[oc]] <- data.table(outcome = pds_out[[oc]], scale = t$scale,
+    pds_est = t$est_display, pds_lo = t$lo_display, pds_hi = t$hi_display, pds_p = t$p_value, k = t$k, i2 = t$i2,
+    slp_without_pds = if (nrow(a)) a$est_display else NA_real_, slp_with_pds = if (nrow(b)) b$est_display else NA_real_)
+}
+R$pds_secondary <- rbindlist(pds_rows)
+knitr::kable(R$pds_secondary, digits = 3)
+```
+
+## Summary forest plot of all analyses of the primary outcome
+
+```{r efig-summary, fig.height = 11}
+# Groups are drawn as labelled header rows (not side strips), with extra space and a rule between groups.
+fam_order <- c("Primary", "Outcome definition", "Confounding", "Cohort definition", "Exposure definition", "Subgroup", "Multilevel")
+fam_title <- c("Primary" = "Primary analysis",
+               "Outcome definition" = "Sensitivity analyses: alternative outcome definitions",
+               "Confounding" = "Sensitivity analyses: alternative confounder adjustment",
+               "Cohort definition" = "Sensitivity analyses: alternative cohort definitions",
+               "Exposure definition" = "Sensitivity analyses: alternative exposure definitions",
+               "Subgroup" = "Subgroup analyses",
+               "Multilevel" = "Heterogeneity analysis (health systems with >1 hospital)")
+summ <- pooled[!is.na(family) & family %in% fam_order & unit == pp]
+summ <- summ[analysis != "subgroup_model_only_cont_nmba_cohort"]   # not reported; dropped from the summary figure
+summ[, family := factor(family, levels = fam_order)]
+summ[, first := analysis == "primary_model_adjusted"]
+setorder(summ, family, -first, label)
+GAP <- 0.8                                            # extra space between groups, in rows
+y <- 0; lay <- list(); seps <- numeric(0)
+for (f in levels(droplevels(summ$family))) {
+  if (length(lay)) { seps <- c(seps, y + 1 - (1 + GAP) / 2); y <- y - GAP }
+  lay[[length(lay) + 1]] <- data.table(y = y, lab = fam_title[[f]], header = TRUE, family = f); y <- y - 1
+  g <- summ[family == f]
+  lay[[length(lay) + 1]] <- g[, .(y = y - seq_len(.N) + 1, lab = label, header = FALSE, family = f, analysis,
+                                  est = est_display, lo = lo_display, hi = hi_display, k)]
+  y <- y - nrow(g)
+}
+lay <- rbindlist(lay, fill = TRUE)
+yl <- c(min(lay$y) - 0.6, max(lay$y) + 1.4); top <- max(lay$y) + 1
+prim <- summ[analysis == "primary_model_adjusted", est_display]
+rows <- lay[header == FALSE]
+rows[, txt := fmt_ci(est, lo, hi, 1)]
+sep_layer <- if (length(seps)) geom_hline(yintercept = seps, colour = "grey70", linewidth = 0.35) else NULL
+ycont <- scale_y_continuous(limits = yl, expand = expansion(0))
+p_lab <- ggplot(lay, aes(y = y)) + sep_layer +
+  geom_text(aes(x = ifelse(header, 0, 0.04), label = lab, fontface = ifelse(header, "bold", "plain")),
+            hjust = 0, size = ifelse(lay$header, 3.7, 3.4), family = BASE_FONT) +
+  annotate("text", x = 0, y = top, label = "Analysis", hjust = 0, fontface = "bold", size = 3.7, family = BASE_FONT) +
+  scale_x_continuous(limits = c(0, 1), expand = expansion(0)) + ycont + coord_cartesian(clip = "off") +
+  theme_void(base_family = BASE_FONT) + theme(plot.margin = margin(5, 0, 5, 5))
+xr <- pad_range(c(rows$lo, rows$hi, 0))
+p_for <- ggplot(rows, aes(x = est, y = y)) + sep_layer +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = prim, linetype = "dotted", colour = "#D2691E") +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0.3) +
+  geom_point(aes(shape = analysis == "primary_model_adjusted"), size = 2.6) +
+  scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 18), guide = "none") +
+  scale_x_continuous(limits = xr) + ycont + labs(x = pp, y = NULL) +
+  theme(axis.text.y = element_blank(), axis.ticks.y = element_blank(), panel.grid.major.y = element_blank(),
+        panel.grid.minor = element_blank(), plot.margin = margin(5, 5, 5, 5))
+p_txt <- ggplot(rows, aes(y = y)) + sep_layer +
+  geom_text(aes(x = 0, label = txt), hjust = 0, size = 3.3, family = BASE_FONT) +
+  geom_text(aes(x = 0.82, label = k), hjust = 0.5, size = 3.3, family = BASE_FONT) +
+  annotate("text", x = c(0, 0.82), y = top, label = c("Difference, pp (95% CI)", "k"), hjust = c(0, 0.5),
+           fontface = "bold", size = 3.7, family = BASE_FONT) +
+  scale_x_continuous(limits = c(0, 1), expand = expansion(0)) + ycont + coord_cartesian(clip = "off") +
+  theme_void(base_family = BASE_FONT) + theme(plot.margin = margin(5, 5, 5, 0))
+p_sum <- (p_lab | p_for | p_txt) + plot_layout(widths = c(3.3, 3, 1.7)) +
+  plot_annotation(caption = "Diamond and dotted line, primary analysis; dashed line, no difference. k, number of health systems.")
+print(p_sum); save_fig(p_sum, "efig_summary_all_analyses", width = 12, height = 1.4 + 0.27 * (diff(yl)))
+R$summary_rows <- summ[, .(family, label, k, est_display, lo_display, hi_display, p_value, i2)]
+```
+
+# 5. Heterogeneity across health systems and hospitals
+
+```{r site-characteristics}
+prim_site <- ok[analysis == "primary_model_adjusted" & term == "lang_cat_6spanish", .(site, yi = estimate, sei = std_error)]
+sc <- read_stem("site_characteristics")
+hl <- read_stem("hospital_language_counts")                 # all adult admissions, by hospital (pipeline file)
+site_x <- if (!is.null(sc)) sc[, .(site, pct_slp_imv = num(pct_spanish_all_imv), pct_non_english_imv = num(pct_non_english_all_imv),
+                                   pct_community = num(pct_community_hospital), n_hospitals = num(n_hospitals))] else data.table(site = character())
+if (!is.null(hl)) {
+  sys <- hl[, .(adm = sum(num(n_admissions), na.rm = TRUE), spa = sum(num(n_spanish), na.rm = TRUE),
+                oth = sum(num(n_other), na.rm = TRUE), mis = sum(num(n_missing), na.rm = TRUE)), by = site]
+  sys[, `:=`(pct_slp_all_admissions = 100 * spa / adm, pct_non_english_all_admissions = 100 * (spa + oth) / (adm - mis))]
+  site_x <- merge(site_x, sys[, .(site, pct_slp_all_admissions, pct_non_english_all_admissions)], by = "site", all = TRUE)
+}
+site_x <- merge(prim_site, site_x, by = "site", all.x = TRUE)
+R$site_x <- site_x
+
+metareg <- function(xvar, lab) {
+  d <- site_x[is.finite(get(xvar)) & is.finite(yi)]
+  if (nrow(d) < 3 || uniqueN(round(d[[xvar]], 6)) < 2) { message("  meta-regression on ", xvar, ": fewer than 3 sites or no variation"); return(NULL) }
+  fit <- tryCatch(metafor::rma(yi = d$yi, sei = d$sei, mods = ~ d[[xvar]], method = META_METHOD, test = "knha"), error = function(e) NULL)
+  if (is.null(fit) || length(fit$beta) < 2) return(NULL)
+  list(fit = fit, d = d, row = data.table(moderator = lab, k = nrow(d), slope = fit$beta[2], slope_lo = fit$ci.lb[2],
+       slope_hi = fit$ci.ub[2], p = fit$pval[2], r2_pct = fit$R2 %||% NA_real_, tau2_resid = fit$tau2))
+}
+mr_specs <- c(pct_slp_imv = "% SLP among IMV patients (all ICUs)", pct_slp_all_admissions = "% SLP among all adult admissions",
+              pct_non_english_imv = "% non-English among IMV patients", pct_non_english_all_admissions = "% non-English among adult admissions with a recorded language",
+              pct_community = "% of cohort in community hospitals")
+mr <- lapply(names(mr_specs), function(v) metareg(v, mr_specs[[v]])); names(mr) <- names(mr_specs)
+R$metareg <- rbindlist(lapply(mr, function(m) m$row), fill = TRUE)
+knitr::kable(R$metareg, digits = 3)
+
+mr_plot <- function(xvar) {
+  m <- mr[[xvar]]; if (is.null(m)) return(NULL); x_lab <- mr_specs[[xvar]]
+  d <- copy(m$d); d[, x := get(xvar)]
+  grid <- seq(min(d$x), max(d$x), length.out = 50)
+  pr <- predict(m$fit, newmods = grid)
+  line <- data.table(x = grid, y = pr$pred, lo = pr$ci.lb, hi = pr$ci.ub)
+  d[, w := 1 / (sei^2 + m$fit$tau2)]
+  ggplot() + geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+    geom_ribbon(data = line, aes(x = x, ymin = lo, ymax = hi), fill = "grey85") +
+    geom_line(data = line, aes(x = x, y = y), colour = "grey30") +
+    geom_errorbar(data = d, aes(x = x, ymin = yi - 1.96 * sei, ymax = yi + 1.96 * sei), width = 0, colour = "grey55") +
+    geom_point(data = d, aes(x = x, y = yi, size = w), colour = "#D2691E") +
+    geom_text(data = d, aes(x = x, y = yi, label = site_label(site)), nudge_y = 0.9, size = 3) +
+    scale_size_continuous(range = c(2, 6), guide = "none") +
+    labs(x = x_lab, y = "Site estimate, percentage points",
+         subtitle = sprintf("Meta-regression slope %.2f pp per 1%% (95%% CI %.2f to %.2f); P = %s",
+                            m$row$slope, m$row$slope_lo, m$row$slope_hi, fmt_p(m$row$p))) +
+    theme(panel.grid.minor = element_blank())
+}
+p_slp <- list(mr_plot("pct_slp_imv"), mr_plot("pct_slp_all_admissions"))
+p_slp <- Filter(Negate(is.null), p_slp)
+if (length(p_slp)) { f <- wrap_plots(p_slp, ncol = 1) + plot_annotation(tag_levels = "A"); print(f)
+  save_fig(f, "efig_het_site_vs_pct_slp", width = 9, height = 4.5 * length(p_slp)) }
+p_ne <- Filter(Negate(is.null), list(mr_plot("pct_non_english_imv"), mr_plot("pct_non_english_all_admissions")))
+if (length(p_ne)) { f <- wrap_plots(p_ne, ncol = 1) + plot_annotation(tag_levels = "A"); print(f)
+  save_fig(f, "efig_het_site_vs_pct_non_english", width = 9, height = 4.5 * length(p_ne)) }
+p_cm <- mr_plot("pct_community")
+if (!is.null(p_cm)) { print(p_cm); save_fig(p_cm, "efig_het_site_vs_pct_community", width = 9, height = 4.5) }
+```
+
+```{r hospital-level}
+# Approach A: per-system lmer, hospital random SLP slope; hospital effect = fixed + BLUP (partially pooled)
+hre <- read_stem("hospital_random_effects")
+hun <- read_stem("hospital_slp_effects_unshrunk")            # approach B: hospital-specific, not shrunk
+vcs <- read_stem("hospital_variance_components")
+# Hospital IDs sent by the sites can identify the hospital (and so the anonymized health system). Replace them with
+# "Hospital A", "Hospital B", ... within each system before anything is plotted or saved. Letters follow the sorted IDs
+# of each system, so a hospital has the same letter in eFigures 7-8 and every hospital table.
+hosp_ids <- unique(rbindlist(lapply(list(hre, hun, hl), function(d)
+  if (!is.null(d) && all(c("site", "hospital_id") %in% names(d))) d[, .(site = as.character(site), hospital_id = as.character(hospital_id))])))
+hosp_map <- if (nrow(hosp_ids)) hosp_ids[order(site, hospital_id)][, hospital_label := paste("Hospital", LETTERS[seq_len(.N)]), by = site][] else NULL
+if (!is.null(hosp_map) && hosp_map[, .N, by = site][, max(N)] > 26) stop("More than 26 hospitals in one system: extend the hospital labels")
+mask_hosp <- function(d) {
+  if (is.null(d) || is.null(hosp_map) || !"hospital_id" %in% names(d)) return(d)
+  d[, `:=`(site = as.character(site), hospital_id = as.character(hospital_id))]
+  d[hosp_map, hospital_id := i.hospital_label, on = .(site, hospital_id)]
+  stopifnot(all(grepl("^Hospital [A-Z]$", d$hospital_id) | is.na(d$hospital_id)))   # no real ID left behind
+  d[]
+}
+hre <- mask_hosp(hre); hun <- mask_hosp(hun); hl <- mask_hosp(hl)
+if ("hospital_id" %in% names(vcs)) vcs <- mask_hosp(vcs)
+# Sites mask zero counts as "<10", so "hospital has >= 1 SLP patient" is read from approach B: the hospital-specific SLP
+# coefficient is estimable only when the hospital treated at least one patient with SLP.
+slp_hosp <- if (!is.null(hun)) hun[is.finite(num(slp_effect_unshrunk)), unique(paste(site, hospital_id))] else character(0)
+if (!is.null(hre)) {
+  # Which random-effects structure each system's model ended with. When the hospital SLP slope was dropped (its variance
+  # estimated at zero), the system has no hospital-specific estimates; say so instead of leaving it out silently.
+  has_col <- "hospital_slp_effect" %in% names(hre)
+  R$hospital_model_spec <- hre[, .(model = model[1], singular = singular[1],
+                                   has_hospital_slopes = if (has_col) any(is.finite(num(.SD[["hospital_slp_effect"]]))) else FALSE),
+                               by = .(site = site_label(site)), .SDcols = if (has_col) "hospital_slp_effect" else "model"]
+  no_slope <- R$hospital_model_spec[has_hospital_slopes == FALSE, site]
+  if (length(no_slope)) message("No hospital-specific SLP slope (slope variance estimated at 0, model fell back): ", paste(no_slope, collapse = ", "))
+}
+if (!is.null(hre) && "hospital_slp_effect" %in% names(hre)) {
+  hre[, `:=`(est = num(hospital_slp_effect), se = num(hospital_slp_effect_se), n_slp_num = num(n_slp))]
+  hre <- hre[is.finite(est)]
+  if (length(slp_hosp)) hre <- hre[paste(site, hospital_id) %in% slp_hosp]      # plot hospitals with >= 1 SLP patient
+  hre[, hospital_key := paste(site_label(site), hospital_id, sep = ": ")]
+  if (!is.null(hl)) hre <- merge(hre, hl[, .(site, hospital_id = as.character(hospital_id), pct_spanish_all = num(pct_spanish))],
+                                 by = c("site", "hospital_id"), all.x = TRUE)
+  R$hospital_A <- hre[, .(site = site_label(site), hospital_id, n_icus, n_elp, n_slp, est, se, lo = est - 1.96 * se, hi = est + 1.96 * se,
+                          pct_spanish_all = if ("pct_spanish_all" %in% names(hre)) pct_spanish_all else NA_real_, singular, model)]
+  hre[, hospital_key := factor(hospital_key, levels = hre[order(est), hospital_key])]
+  p_cat <- ggplot(hre, aes(x = est, y = hospital_key, colour = site_label(site))) +
+    geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+    geom_errorbarh(aes(xmin = est - 1.96 * se, xmax = est + 1.96 * se), height = 0.25) + geom_point(size = 2.2) +
+    labs(x = "Hospital-level SLP association, percentage points (partially pooled)", y = NULL, colour = "Health system") +
+    theme(panel.grid.minor = element_blank(), legend.position = "right")
+  print(p_cat); save_fig(p_cat, "efig_het_hospital_effects", width = 10, height = 2 + 0.28 * nrow(hre))
+  # Hospital effect vs hospital % SLP among all adult admissions, with a system random effect
+  hh <- hre[is.finite(pct_spanish_all) & is.finite(se) & se > 0]
+  if (nrow(hh) >= 4) {
+    fit_h <- tryCatch(metafor::rma.mv(yi = est, V = se^2, mods = ~ pct_spanish_all, random = ~ 1 | site, data = hh, test = "t"), error = function(e) NULL)
+    # Two short lines: one long subtitle ran off the right edge of the plot
+    sub <- if (is.null(fit_h)) NULL else sprintf("Slope, %.2f pp per 1%% SLP (95%% CI, %.2f to %.2f); P = %s\nMultilevel meta-regression with a health system random effect",
+                                                  fit_h$beta[2], fit_h$ci.lb[2], fit_h$ci.ub[2], fmt_p(fit_h$pval[2]))
+    R$hospital_metareg <- if (is.null(fit_h)) NULL else data.table(k_hospitals = nrow(hh), k_systems = uniqueN(hh$site), slope = fit_h$beta[2],
+                                                                    lo = fit_h$ci.lb[2], hi = fit_h$ci.ub[2], p = fit_h$pval[2])
+    p_hs <- ggplot(hh, aes(x = pct_spanish_all, y = est, colour = site_label(site))) +
+      geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+      geom_errorbar(aes(ymin = est - 1.96 * se, ymax = est + 1.96 * se), width = 0, alpha = 0.6) + geom_point(size = 2.6) +
+      { if (!is.null(fit_h)) geom_abline(intercept = fit_h$beta[1], slope = fit_h$beta[2], colour = "grey30") } +
+      labs(x = "% SLP among all adult admissions to the hospital", y = "Hospital-level SLP association, pp", colour = "Health system", subtitle = sub) +
+      theme(panel.grid.minor = element_blank(), plot.subtitle = element_text(size = 10, lineheight = 1.1),
+            plot.title.position = "plot")
+    print(p_hs); save_fig(p_hs, "efig_het_hospital_vs_pct_slp", width = 10, height = 6)
+  }
+}
+# Between-hospital SD of the SLP association, per system
+if (!is.null(vcs)) {
+  # (1 + slp | hospital) gives group "hospital_re"; (1 | h) + (0 + slp | h) gives "hospital_re.1"
+  R$hospital_sd <- vcs[grepl("^hospital_re(\\.[0-9]+)?$", group) & term1 == "slp" & (is.na(term2) | term2 == ""),
+                       .(site = site_label(site), sd_slp_effect = num(sd_cor), n_hospitals, n_icus, singular, model)]
+}
+# Approach B outlier rule: hospitals more than 3 SD from the pooled estimate across all hospitals
+if (!is.null(hun)) {
+  hun[, `:=`(est = num(slp_effect_unshrunk), se = num(slp_effect_unshrunk_se))]
+  hb <- hun[is.finite(est) & is.finite(se) & se > 0]
+  if (nrow(hb) >= 3) {
+    fit_b <- tryCatch(metafor::rma.mv(yi = est, V = se^2, random = ~ 1 | site / hospital_id, data = hb), error = function(e) NULL)
+    mu <- if (is.null(fit_b)) mean(hb$est) else as.numeric(fit_b$beta)
+    sdv <- sd(hb$est)
+    hb[, `:=`(pooled_all_hospitals = mu, sd_across_hospitals = sdv, z_from_pooled = (est - mu) / sdv, outlier_3sd = abs(est - mu) > 3 * sdv)]
+    R$hospital_B <- hb[, .(site = site_label(site), hospital_id, n_icus, n_elp, n_slp, est, se, lo = est - 1.96 * se, hi = est + 1.96 * se,
+                           pct_spanish_all_admissions, pooled_all_hospitals, sd_across_hospitals, z_from_pooled, outlier_3sd)]
+    message(hb[outlier_3sd == TRUE, .N], " hospital(s) beyond 3 SD of the pooled hospital estimate")
+  }
+}
+R$n_hospitals <- data.table(
+  n_systems = length(SITES),
+  n_hospitals_total = if (!is.null(hun)) uniqueN(hun[, paste(site, hospital_id)]) else if (!is.null(hre)) uniqueN(hre[, paste(site, hospital_id)]) else NA_integer_,
+  n_hospitals_with_slp = if (length(slp_hosp)) length(slp_hosp) else NA_integer_)
+
+```
+
+# 6. Pooled descriptive results for the text and eTables
+
+```{r descriptive-pooling}
+sum_na <- function(x) if (all(is.na(x))) NA_real_ else sum(x, na.rm = TRUE)
+
+# 6a. Outcome distribution: pooled histogram + approximate median and IQR from the bins
+hb <- read_stem("pds48_histogram_bins")
+if (!is.null(hb)) {
+  hb[, N := num(N)]
+  ph <- hb[, .(N = sum_na(N), sites_hidden = sum(is.na(N))), by = .(lang_cat_6, pds_bin)]
+  ph[, pct := 100 * N / sum(N, na.rm = TRUE), by = lang_cat_6]
+  bins <- c("0", "(0,10]", "(10,20]", "(20,30]", "(30,40]", "(40,50]", "(50,60]", "(60,70]", "(70,80]", "(80,90]", "(90,100]", "100")
+  ph[, pds_bin := factor(pds_bin, levels = bins)]
+  approx_q <- function(d, q) {                             # linear interpolation inside 10-point bins; 0 and 100 are point masses
+    d <- d[order(pds_bin)]; d[is.na(N), N := 0]; cum <- cumsum(d$N) / sum(d$N)
+    lo <- c(0, 0, seq(0, 90, 10), 100); hi <- c(0, seq(10, 100, 10), 100)
+    i <- which(cum >= q)[1]; prev <- if (i == 1) 0 else cum[i - 1]
+    if (hi[i] == lo[i]) return(lo[i]); lo[i] + (q - prev) / (cum[i] - prev) * (hi[i] - lo[i])
+  }
+  R$pds_distribution <- ph[, .(n = sum(N, na.rm = TRUE), approx_median = approx_q(.SD, .5), approx_p25 = approx_q(.SD, .25),
+                               approx_p75 = approx_q(.SD, .75), pct_zero = pct[pds_bin == "0"], pct_100 = pct[pds_bin == "100"]), by = lang_cat_6]
+  R$pds_histogram <- ph
+  p_hist <- ggplot(ph[!is.na(pds_bin)], aes(x = pds_bin, y = pct, fill = lang_cat_6)) +
+    geom_col(position = position_dodge(0.8), width = 0.75) +
+    scale_fill_manual(values = c(english = "#4477AA", spanish = "#D2691E"), labels = c(english = "ELP", spanish = "SLP"), name = NULL) +
+    labs(x = "Time in deep sedation, hours 4-48, %", y = "Patients, %") +
+    theme(legend.position = "bottom", panel.grid.minor = element_blank(), axis.text.x = element_text(angle = 30, hjust = 1))
+  print(p_hist); save_fig(p_hist, "efig_outcome_histogram", width = 10, height = 5.5)
+}
+
+# 6b. RASS documentation and imputed hours
+rh <- read_stem("rass_patient_hours")
+if (!is.null(rh)) {
+  cols <- c("n_patients", "n_rass_total", "n_rass_total_4_48", "analyzed_hours", "imputed_hours", "carried_hours", "n_any_imputed")
+  rh[, (intersect(cols, names(rh))) := lapply(.SD, num), .SDcols = intersect(cols, names(rh))]
+  R$rass_hours_by_site <- rh
+  R$rass_hours <- rh[, .(sites = .N, n_patients = sum_na(n_patients), n_rass_total = sum_na(n_rass_total),
+                         n_rass_total_4_48 = sum_na(n_rass_total_4_48), analyzed_hours = sum_na(analyzed_hours),
+                         imputed_hours = sum_na(imputed_hours), carried_hours = sum_na(carried_hours), n_any_imputed = sum_na(n_any_imputed)), by = group]
+  R$rass_hours[, `:=`(rass_per_patient_0_48 = n_rass_total / n_patients, rass_per_patient_4_48 = n_rass_total_4_48 / n_patients,
+                      pct_hours_imputed = 100 * imputed_hours / analyzed_hours, pct_hours_carried = 100 * carried_hours / analyzed_hours,
+                      pct_patients_any_imputed = 100 * n_any_imputed / n_patients)]
+}
+
+# 6c. Era sample sizes by site and era estimates by site
+ec <- read_stem("era_counts_by_language")
+R$era_counts <- ec
+R$era_by_site <- ok[analysis %in% era_an & term == "lang_cat_6spanish",
+                    .(site = site_label(site), era = names(era_an)[match(analysis, era_an)], estimate, ci_lower, ci_upper, n_ref, n_target)]
+
+# 6d. COVID-19 by language and era
+cv <- read_stem("covid_by_language_era")
+if (!is.null(cv)) {
+  cv[, n_covid_raw := n_covid]
+  cv[, `:=`(n = num(n), n_covid = num(n_covid))]
+  R$covid <- cv[, .(sites = .N, n = sum_na(n), n_covid = sum_na(n_covid), sites_hidden = sum(is.na(n_covid))), by = .(era, lang_cat_6)]
+  R$covid[, `:=`(pct_covid = 100 * n_covid / n, pct_no_covid = 100 * (n - n_covid) / n)]
+  # By health system: keep each site's own counts; "<10" stays as text
+  R$covid_site <- cv[, .(site, era, lang_cat_6, n, n_covid, n_covid_txt = as.character(n_covid_raw), pct_covid = num(pct_covid))]
+}
+
+# 6e. Procedural intubations
+R$procedural_summary <- read_stem("procedural_stay_summary")
+pdst <- read_stem("procedural_destination")
+if (!is.null(pdst)) R$procedural_destination <- pdst[, .(N = sum_na(num(N)), sites = .N), by = .(icu_group, post_procedure_location, post_procedure_icu_type)][order(icu_group, -N)]
+olr <- read_stem("no_long_or_removed_counts")
+if (!is.null(olr)) R$long_or_removed <- olr[, .(n_removed = sum_na(num(n_removed)), n_in_primary = sum_na(num(n_in_primary)),
+                                                sites_hidden = sum(is.na(num(n_removed)))), by = .(icu_group, lang_cat_6)][
+                                         , pct_removed := 100 * n_removed / n_in_primary][]
+ila <- read_stem("icu_late_added_by_language")
+if (!is.null(ila)) R$icu_late_added <- ila[, .(n_added = sum_na(num(n_added)), n_with_icu = sum_na(num(n_with_icu))), by = lang_cat_6]
+
+# 6f. Exclusions by site and language and the CONSORT flow
+ex <- read_stem("exclusion_by_language")
+if (!is.null(ex)) {
+  R$exclusions_by_site <- ex
+  num_cols <- intersect(c("n_index", "n_met_any", "n_only_this", "n_excl_step", "n_excluded_total"), names(ex))
+  ex[, (num_cols) := lapply(.SD, num), .SDcols = num_cols]
+  R$exclusions_pooled <- ex[, lapply(.SD, sum_na), by = .(criterion, lang_group_excl), .SDcols = num_cols][
+    , `:=`(pct_met_any = 100 * n_met_any / n_index, pct_only_this = 100 * n_only_this / n_index,
+           pct_of_all_excluded = 100 * n_excl_step / n_excluded_total)][]
+}
+cf <- read_stem("consort_flow")
+if (!is.null(cf)) {
+  step_order <- unique(cf$step)
+  R$consort <- cf[, .(sites = .N, episodes = sum_na(num(episodes)), hospitalizations = sum_na(num(hospitalizations)),
+                      patients = sum_na(num(patients)), episodes_removed = sum_na(num(episodes_removed))), by = .(type, step)][
+    order(match(step, step_order))]
+}
+ii <- read_stem("icu_imv_counts")
+if (!is.null(ii)) R$icu_imv <- ii[period_type == "all", .(sites = .N, n_hospitalizations = sum_na(num(n_hospitalizations)),
+                                                           n_icu_hospitalizations = sum_na(num(n_icu_hospitalizations)),
+                                                           n_icu_with_imv = sum_na(num(n_icu_with_imv)))][
+  , `:=`(pct_icu = 100 * n_icu_hospitalizations / n_hospitalizations, pct_icu_with_imv = 100 * n_icu_with_imv / n_icu_hospitalizations)][]
+
+# 6g. Ethnicity and language, race of patients with SLP
+el <- read_stem("ethnicity_by_language")
+if (!is.null(el)) {
+  el[, N := num(N_censored)]
+  el[, ethnicity_category := canon_level("ethnicity_category", ethnicity_category)]
+  R$eth_lang <- el[, .(N = sum_na(N), sites_hidden = sum(is.na(N))), by = .(lang_cat_6, ethnicity_category)]
+  R$eth_lang[, `:=`(pct_within_language = 100 * N / sum(N, na.rm = TRUE)), by = lang_cat_6]
+  R$eth_lang[, `:=`(pct_within_ethnicity = 100 * N / sum(N, na.rm = TRUE)), by = ethnicity_category]
+}
+sr <- read_stem("spanish_race_cell_counts")
+if (!is.null(sr)) sr[, race_category := canon_level("race_category", race_category)]
+if (!is.null(sr)) R$slp_race <- sr[, .(N = sum_na(num(N_censored)), sites_hidden = sum(is.na(num(N_censored)))), by = race_category]
+
+# 6h. Individual comorbidities, overlap weights, IPW diagnostics
+ep <- read_stem("elixhauser_indicator_prevalence")
+if (!is.null(ep)) R$elix_prev <- ep[, .(n = sum_na(num(n)), N = sum_na(num(N)), sites_modelled = sum(in_model %in% c(TRUE, "TRUE"))), by = .(comorbidity, lang_cat_6)][
+  , pct := 100 * n / N][]
+pb <- read_stem("ps_overlap_balance")
+if (!is.null(pb)) {
+  pb[, `:=`(smd_u = num(smd_unweighted), smd_w = num(smd_weighted))]
+  # ICU and hospital fixed-effect levels carry each site's own unit IDs, which identify hospitals, and each exists at one
+  # site only. Collapse them to one row per variable: the largest SMDs across all units.
+  unit_vars <- grepl("icu|hospital", pb$variable, ignore.case = TRUE)
+  if (any(unit_vars)) pb[unit_vars, level := "All units (site-specific levels)"]
+  R$ps_balance <- pb[, .(sites = uniqueN(site[is.finite(smd_u)]), median_smd_unweighted = median(smd_u, na.rm = TRUE),
+                         max_abs_smd_unweighted = suppressWarnings(max(abs(smd_u), na.rm = TRUE)),
+                         max_abs_smd_weighted = suppressWarnings(max(abs(smd_w), na.rm = TRUE))), by = .(variable, level)]
+  R$ps_balance[!is.finite(max_abs_smd_unweighted), max_abs_smd_unweighted := NA][!is.finite(max_abs_smd_weighted), max_abs_smd_weighted := NA]
+}
+R$ps_summary  <- read_stem("ps_overlap_summary")
+R$ipw_model   <- read_stem("ipw_model_diagnostics_full_48hr")
+R$ipw_weights <- read_stem("ipw_weight_diagnostics_full_48hr")
+R$ipw_balance <- read_stem("ipw_balance_summary_full_48hr")
+R$ipw_runlog  <- read_stem("ipw_diagnostics_run_log")
+
+# 6i. Cohort sizes per site and inputs available at each site
+R$cleaning  <- read_stem("01_analysis_cleaning_summary")
+R$inputs    <- read_stem("input_availability")
+R$icu_types <- read_stem("icu_counts_table_1")
+R$ct_check  <- read_stem("icu_types_ct_check")
+
+# 6j. Hospitalizations by language preference, year and era (all adult and ICU), and ICU/IMV by era
+# Site files from the pipeline: hospitalizations_by_language_{year,era}[_icu], icu_imv_counts.
+# A site cell shown as "<10" is pooled as SMALL_CELL_VALUE and flagged; a row total shown as "suppressed" is rebuilt
+# from the group counts (with the same substitution).
+LANG_COLS <- c(ELP = "n_ELP", SLP = "n_SLP", ONELP = "n_ONELP", missing = "n_missing_language")
+lang_long <- function(x, by_col) {
+  if (is.null(x) || !nrow(x)) return(NULL)
+  x <- copy(x); x[, period := as.character(get(by_col))]
+  for (g in names(LANG_COLS)) {
+    raw <- as.character(x[[LANG_COLS[[g]]]])
+    hid <- !is.na(raw) & grepl("<", raw)
+    x[, (paste0("v_", g)) := fifelse(hid, as.numeric(SMALL_CELL_VALUE), num(raw))]
+    x[, (paste0("h_", g)) := hid]
+  }
+  x[, total := num(n_total)]
+  x[is.na(total), total := rowSums(.SD, na.rm = TRUE), .SDcols = paste0("v_", names(LANG_COLS))]
+  x[, any_hidden := Reduce(`|`, .SD), .SDcols = paste0("h_", names(LANG_COLS))]
+  x[, .(site, period, ELP = v_ELP, SLP = v_SLP, ONELP = v_ONELP, missing = v_missing, total, any_hidden)]
+}
+lang_pool <- function(l) {
+  if (is.null(l)) return(NULL)
+  out <- l[total > 0, .(sites = uniqueN(site), ELP = sum(ELP, na.rm = TRUE), SLP = sum(SLP, na.rm = TRUE), ONELP = sum(ONELP, na.rm = TRUE),
+               missing = sum(missing, na.rm = TRUE), total = sum(total, na.rm = TRUE), includes_hidden = any(any_hidden)), by = period]
+  out[, `:=`(pct_SLP = 100 * SLP / total, pct_SLP_known_language = 100 * SLP / (total - missing),
+             pct_ONELP_known_language = 100 * ONELP / (total - missing), pct_missing = 100 * missing / total)][]
+}
+add_site_pct <- function(l) if (is.null(l)) NULL else l[, `:=`(pct_SLP = 100 * SLP / total,
+                                                               pct_SLP_known_language = 100 * SLP / (total - missing))][]
+for (nm in c("year", "era")) for (icu in c(FALSE, TRUE)) {
+  stem <- paste0("hospitalizations_by_language_", nm, if (icu) "_icu" else "")
+  key  <- paste0("lang_", nm, if (icu) "_icu" else "")
+  l <- lang_long(read_stem(stem), nm)
+  R[[paste0(key, "_site")]] <- add_site_pct(l)
+  R[[key]] <- lang_pool(l)
+}
+era_order <- c("pre_pandemic", "pandemic", "endemic")
+for (k in c("lang_era", "lang_era_icu")) if (!is.null(R[[k]])) R[[k]] <- R[[k]][order(match(period, era_order))]
+for (k in c("lang_year", "lang_year_icu")) if (!is.null(R[[k]])) R[[k]] <- R[[k]][order(as.integer(period))]
+
+# ICU and IMV by era and year (the overall row is R$icu_imv above)
+if (!is.null(ii)) {
+  ii2 <- copy(ii)[period_type %in% c("era", "year")]
+  cnt <- c("n_hospitalizations", "n_icu_hospitalizations", "n_icu_with_imv", "n_imv_any_location")
+  for (cc in cnt) { raw <- as.character(ii2[[cc]]); ii2[, (cc) := fifelse(grepl("<", raw), as.numeric(SMALL_CELL_VALUE), num(raw))] }
+  R$icu_imv_period <- ii2[, c(list(sites = uniqueN(site[n_hospitalizations > 0])), lapply(.SD, sum, na.rm = TRUE)), by = .(period_type, period), .SDcols = cnt][
+    , `:=`(pct_icu = 100 * n_icu_hospitalizations / n_hospitalizations, pct_icu_with_imv = 100 * n_icu_with_imv / n_icu_hospitalizations)][
+    order(period_type, match(period, era_order), period)]
+}
+```
+
+# 7. Save
+
+```{r save}
+R$catalog <- catalog
+R$meta_settings <- data.table(method = META_METHOD, test = META_TEST, sites = paste(SITES, collapse = ", "), run = format(Sys.time()))
+saveRDS(R, file.path(pooled_results_dir, "meta_results.rds"))
+for (nm in names(R)) if (is.data.frame(R[[nm]])) fwrite(R[[nm]], file.path(pooled_results_dir, paste0(nm, ".csv")))
+message("Saved ", length(R), " result tables to ", pooled_results_dir)
+message(length(list.files(figures_dir, pattern = "\\.png$")), " figures in ", figures_dir)
+```
